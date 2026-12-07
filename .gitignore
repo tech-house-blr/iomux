@@ -1,0 +1,23 @@
+# Binaries
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+/iomux-gui
+
+# Test & coverage outputs
+*.test
+*.out
+coverage.txt
+
+# Local snapshots & logs
+*.snapshot.json
+*snapshot*.json
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1269 @@
+//go:build linux
+
+package probe
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/alphacfter/iomux/internal/analyzer"
+	"github.com/alphacfter/iomux/internal/model"
+)
+
+func probePlatform(ctx context.Context) (*model.SystemReport, error) {
+	rawCmdline := readTrimmedFile("/proc/cmdline")
+	hostInfo := probeLinuxHostInfo(rawCmdline)
+	cpuInfo, cpuidInfo := ProbeCPUID()
+	enrichLinuxCPUAndIOMMU(&cpuInfo, rawCmdline)
+
+	mods := readLoadedKernelModules()
+	procs := scanLinuxProcesses()
+
+	gpus := probeLinuxGPUs(ctx, hostInfo.KernelVersion)
+	muxInfo := probeLinuxDisplayMux(gpus, mods)
+	type1VMs, otherVMs := probeLinuxVMs(ctx, procs)
+	hvEntries := buildLinuxHypervisors(cpuidInfo, cpuInfo, mods, procs, gpus)
+
+	report := &model.SystemReport{
+		SchemaVersion: model.SchemaVersion,
+		Timestamp:     time.Now().UTC(),
+		Host:          hostInfo,
+		CPU:           cpuInfo,
+		CPUID:         cpuidInfo,
+		Hypervisors:   hvEntries,
+		Type1VMs:      type1VMs,
+		OtherVMs:      otherVMs,
+		GPUs:          gpus,
+		DisplayMux:    muxInfo,
+	}
+
+	analyzer.Analyze(report)
+	return report, nil
+}
+
+func probeLinuxHostInfo(rawCmdline string) model.HostInfo {
+	hostname, _ := os.Hostname()
+	kernelVer := readTrimmedFile("/proc/sys/kernel/osrelease")
+	safeCmdline := sanitizeKernelCmdline(rawCmdline)
+
+	osRel := parseOSRelease("/etc/os-release")
+	productName := osRel["PRETTY_NAME"]
+	if productName == "" {
+		productName = osRel["NAME"]
+	}
+	if productName == "" {
+		productName = "Linux"
+	}
+	versionID := osRel["VERSION_ID"]
+	editionID := osRel["ID"]
+
+	isProxmox := dirExists("/etc/pve") || fileExists("/usr/bin/pveversion")
+	if isProxmox && !strings.Contains(strings.ToLower(productName), "proxmox") {
+		productName = "Proxmox VE (" + productName + ")"
+	}
+
+	firmware := "BIOS / Legacy"
+	if dirExists("/sys/firmware/efi") || procMountsHas("efivarfs") {
+		firmware = "UEFI"
+	}
+
+	return model.HostInfo{
+		Hostname:         hostname,
+		OS:               "linux",
+		Arch:             "amd64",
+		ProductName:      productName,
+		EditionID:        editionID,
+		DisplayVersion:   versionID,
+		BuildNumber:      kernelVer,
+		KernelVersion:    kernelVer,
+		KernelCmdline:    safeCmdline,
+		InstallationType: map[bool]string{true: "Hypervisor Host", false: "Desktop / Workstation"}[isProxmox],
+		IsServerSKU:      isProxmox,
+		IsElevated:       os.Geteuid() == 0,
+		FirmwareType:     firmware,
+	}
+}
+
+func enrichLinuxCPUAndIOMMU(cpu *model.CPUInfo, cmdline string) {
+	// Fallback check via /proc/cpuinfo if CPUID virtualization flag was masked
+	if !cpu.VirtualizationCapable {
+		if data, err := readBoundedFile("/proc/cpuinfo", 512*1024); err == nil {
+			text := string(data)
+			if strings.Contains(text, " vmx ") || strings.Contains(text, " vmx\n") {
+				cpu.VirtualizationCapable = true
+				cpu.VirtualizationTech = "Intel VT-x (VMX)"
+			} else if strings.Contains(text, " svm ") || strings.Contains(text, " svm\n") {
+				cpu.VirtualizationCapable = true
+				cpu.VirtualizationTech = "AMD-V (SVM)"
+			}
+		}
+	}
+
+	groups, _ := os.ReadDir("/sys/kernel/iommu_groups")
+	iommuUnits, _ := os.ReadDir("/sys/class/iommu")
+	groupCount := len(groups)
+
+	if groupCount > 0 {
+		cpu.IOMMUAvailable = true
+		mode := ""
+		if strings.Contains(cmdline, "iommu=pt") {
+			mode = ", passthrough DMA"
+		}
+		cpu.IOMMUDetail = fmt.Sprintf("Active (%d IOMMU groups%s)", groupCount, mode)
+		return
+	}
+
+	cpu.IOMMUAvailable = false
+	switch cpu.Vendor {
+	case "GenuineIntel":
+		if strings.Contains(cmdline, "intel_iommu=on") {
+			cpu.IOMMUDetail = "Disabled in UEFI BIOS (enable Intel VT-d)"
+		} else if len(iommuUnits) > 0 {
+			cpu.IOMMUDetail = "Inactive — add 'intel_iommu=on iommu=pt' to kernel cmdline"
+		} else {
+			cpu.IOMMUDetail = "Inactive — enable VT-d in BIOS and add 'intel_iommu=on iommu=pt'"
+		}
+	case "AuthenticAMD":
+		if strings.Contains(cmdline, "amd_iommu=off") {
+			cpu.IOMMUDetail = "Disabled via amd_iommu=off kernel parameter"
+		} else {
+			cpu.IOMMUDetail = "Inactive — enable IOMMU in UEFI BIOS and add 'iommu=pt'"
+		}
+	default:
+		cpu.IOMMUDetail = "No active IOMMU groups in /sys/kernel/iommu_groups"
+	}
+}
+
+type linuxProcInfo struct {
+	names    map[string]bool
+	cmdlines [][]string
+}
+
+func scanLinuxProcesses() linuxProcInfo {
+	info := linuxProcInfo{names: make(map[string]bool)}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return info
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid := e.Name()
+		if pid[0] < '0' || pid[0] > '9' {
+			continue
+		}
+		comm := readTrimmedFile(filepath.Join("/proc", pid, "comm"))
+		if comm != "" {
+			info.names[strings.ToLower(comm)] = true
+		}
+		if strings.HasPrefix(comm, "qemu-system-") || comm == "kvm" {
+			if raw, err := readBoundedFile(filepath.Join("/proc", pid, "cmdline"), 64*1024); err == nil && len(raw) > 0 {
+				parts := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+				info.cmdlines = append(info.cmdlines, parts)
+			}
+		}
+	}
+	return info
+}
+
+func readLoadedKernelModules() map[string]bool {
+	mods := make(map[string]bool)
+	f, err := os.Open("/proc/modules")
+	if err != nil {
+		return mods
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) > 0 {
+			mods[fields[0]] = true
+		}
+	}
+	return mods
+}
+
+func buildLinuxHypervisors(
+	cpuidInfo model.CPUIDHypervisorInfo,
+	cpuInfo model.CPUInfo,
+	mods map[string]bool,
+	procs linuxProcInfo,
+	gpus []model.GPUDevice,
+) []model.HypervisorEntry {
+	var list []model.HypervisorEntry
+
+	// 1. Linux KVM (In-Kernel Type-1 Hypervisor)
+	kvmBase := mods["kvm"]
+	kvmVendorName := "kvm_intel"
+	if cpuInfo.Vendor == "AuthenticAMD" {
+		kvmVendorName = "kvm_amd"
+	}
+	kvmVendor := mods["kvm_intel"] || mods["kvm_amd"]
+	devKVM := fileExists("/dev/kvm")
+	qemuBin := commandExists("qemu-system-x86_64") || commandExists("virsh") || commandExists("qm")
+
+	var kvmDrivers []model.DriverStatus
+	kvmDrivers = append(kvmDrivers, model.DriverStatus{
+		Name:      "kvm",
+		Installed: kvmBase || devKVM,
+		Running:   kvmBase,
+		State:     boolState(kvmBase, "Loaded", "Not Loaded"),
+	})
+	kvmDrivers = append(kvmDrivers, model.DriverStatus{
+		Name:      kvmVendorName,
+		Installed: kvmVendor || devKVM,
+		Running:   kvmVendor,
+		State:     boolState(kvmVendor, "Loaded", "Not Loaded"),
+	})
+	if nested := readTrimmedFile("/sys/module/" + kvmVendorName + "/parameters/nested"); nested != "" {
+		nestedOn := nested == "Y" || nested == "1"
+		kvmDrivers = append(kvmDrivers, model.DriverStatus{
+			Name:      "nested",
+			Installed: true,
+			Running:   nestedOn,
+			State:     boolState(nestedOn, "On", "Off"),
+		})
+	}
+
+	var kvmProcs []string
+	for _, p := range []string{"libvirtd", "virtqemud", "qemu-system-x86", "pvedaemon"} {
+		if procs.names[p] {
+			kvmProcs = append(kvmProcs, p)
+		}
+	}
+
+	list = append(list, model.HypervisorEntry{
+		ID:               "kvm",
+		Name:             "Linux KVM",
+		Category:         "In-Kernel Type-1 Hypervisor",
+		Installed:        kvmBase || devKVM || qemuBin,
+		Active:           kvmVendor && devKVM,
+		OwnsRingMinus1:   kvmVendor && !cpuidInfo.HypervisorPresent,
+		Drivers:          kvmDrivers,
+		RunningProcesses: kvmProcs,
+	})
+
+	// 2. VFIO Passthrough Stack
+	devVFIO := fileExists("/dev/vfio/vfio")
+	vfioMod := mods["vfio"] || devVFIO
+	vfioPCI := mods["vfio_pci"]
+	vfioBound := 0
+	for _, g := range gpus {
+		if g.KernelDriver == "vfio-pci" {
+			vfioBound++
+		}
+	}
+
+	vfioDrivers := []model.DriverStatus{
+		{
+			Name:      "vfio",
+			Installed: vfioMod,
+			Running:   vfioMod,
+			State:     boolState(vfioMod, "Available", "Not Loaded"),
+		},
+		{
+			Name:      "vfio-pci",
+			Installed: vfioPCI || vfioBound > 0 || vfioMod,
+			Running:   vfioPCI || vfioBound > 0,
+			State:     boolState(vfioPCI || vfioBound > 0, "Loaded", "Standby (modprobe on bind)"),
+		},
+	}
+
+	list = append(list, model.HypervisorEntry{
+		ID:        "vfio",
+		Name:      "VFIO PCIe Passthrough",
+		Category:  "Kernel IOMMU Driver",
+		Installed: vfioMod,
+		Active:    (vfioPCI || vfioBound > 0) && cpuInfo.IOMMUAvailable,
+		Drivers:   vfioDrivers,
+	})
+
+	// 3. Optional Competing Type-2 Hypervisors — ONLY include when installed or loaded
+	vboxLoaded := mods["vboxdrv"]
+	vboxInstalled := vboxLoaded || commandExists("VBoxManage") || commandExists("vboxmanage")
+	if vboxInstalled {
+		list = append(list, model.HypervisorEntry{
+			ID:        "vbox",
+			Name:      "Oracle VirtualBox",
+			Category:  "Type-2 Hypervisor",
+			Installed: true,
+			Active:    vboxLoaded || procs.names["virtualboxvm"] || procs.names["vboxheadless"],
+			Drivers: []model.DriverStatus{
+				{Name: "vboxdrv", Installed: true, Running: vboxLoaded, State: boolState(vboxLoaded, "Loaded", "Stopped")},
+			},
+		})
+	}
+
+	vmwLoaded := mods["vmmon"]
+	vmwInstalled := vmwLoaded || commandExists("vmware") || commandExists("vmrun")
+	if vmwInstalled {
+		list = append(list, model.HypervisorEntry{
+			ID:        "vmware",
+			Name:      "VMware Workstation",
+			Category:  "Type-2 Hypervisor",
+			Installed: true,
+			Active:    vmwLoaded || procs.names["vmware-vmx"],
+			Drivers: []model.DriverStatus{
+				{Name: "vmmon", Installed: true, Running: vmwLoaded, State: boolState(vmwLoaded, "Loaded", "Stopped")},
+			},
+		})
+	}
+
+	return list
+}
+
+type nvidiaSMIInfo struct {
+	name      string
+	vramBytes uint64
+	driverVer string
+}
+
+func queryNvidiaSMI(ctx context.Context) map[string]nvidiaSMIInfo {
+	out := make(map[string]nvidiaSMIInfo)
+	nvBin, ok := trustedLinuxBinary("nvidia-smi")
+	if !ok {
+		return out
+	}
+	raw, err := runBoundedCommand(ctx, 2*time.Second, nvBin,
+		"--query-gpu=pci.bus_id,name,memory.total,driver_version",
+		"--format=csv,noheader,nounits",
+	)
+	if err != nil {
+		return out
+	}
+
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), ",")
+		if len(parts) < 4 {
+			continue
+		}
+		bdf := normalizeBDF(strings.TrimSpace(parts[0]))
+		mib, _ := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 64)
+		out[bdf] = nvidiaSMIInfo{
+			name:      strings.TrimSpace(parts[1]),
+			vramBytes: mib * 1024 * 1024,
+			driverVer: strings.TrimSpace(parts[3]),
+		}
+	}
+	return out
+}
+
+func normalizeBDF(bdf string) string {
+	bdf = strings.ToLower(strings.TrimSpace(bdf))
+	// nvidia-smi often emits 8-digit domain 00000000:01:00.0 -> normalize to 0000:01:00.0
+	if idx := strings.IndexByte(bdf, ':'); idx > 4 {
+		dom := strings.TrimLeft(bdf[:idx], "0")
+		if dom == "" {
+			dom = "0"
+		}
+		bdf = fmt.Sprintf("%04s%s", dom, bdf[idx:])
+		bdf = strings.ReplaceAll(bdf, " ", "0")
+	}
+	return bdf
+}
+
+func probeLinuxGPUs(ctx context.Context, kernelVer string) []model.GPUDevice {
+	entries, err := os.ReadDir("/sys/bus/pci/devices")
+	if err != nil {
+		return nil
+	}
+
+	type rawPCIGPU struct {
+		bdf    string
+		dir    string
+		venHex string
+		devHex string
+		subVen string
+		subDev string
+		class  string
+	}
+
+	var candidates []rawPCIGPU
+	neededVendors := make(map[string]bool)
+
+	for _, e := range entries {
+		bdf := e.Name()
+		dir := filepath.Join("/sys/bus/pci/devices", bdf)
+		cls := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(dir, "class"))), "0x")
+		// PCI base class 03 = Display controller (0300 VGA, 0302 3D controller, 0380 Display)
+		if !strings.HasPrefix(cls, "03") {
+			continue
+		}
+		ven := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(dir, "vendor"))), "0x")
+		dev := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(dir, "device"))), "0x")
+		subVen := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(dir, "subsystem_vendor"))), "0x")
+		subDev := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(dir, "subsystem_device"))), "0x")
+		neededVendors[ven] = true
+
+		candidates = append(candidates, rawPCIGPU{
+			bdf:    strings.ToLower(bdf),
+			dir:    dir,
+			venHex: ven,
+			devHex: dev,
+			subVen: subVen,
+			subDev: subDev,
+			class:  cls,
+		})
+	}
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	pciNames := lookupPCIDeviceNames(neededVendors)
+	nvSMI := queryNvidiaSMI(ctx)
+	nvProcVer := parseNvidiaProcVersion()
+
+	var gpus []model.GPUDevice
+	anyEnabledOutput := false
+
+	for _, c := range candidates {
+		venUpper := strings.ToUpper(c.venHex)
+		devUpper := strings.ToUpper(c.devHex)
+		vendor, vendorKey := classifyGPUVendor(venUpper, "", "")
+
+		// 1. Model Name resolution: NVIDIA procfs/smi -> pci.ids -> fallback
+		name := ""
+		if smi, ok := nvSMI[c.bdf]; ok && smi.name != "" {
+			name = smi.name
+		}
+		if name == "" {
+			name = readNvidiaProcModel(c.bdf)
+		}
+		if name == "" {
+			rawName := pciNames[c.venHex+":"+c.devHex]
+			name = cleanPCIGPUName(vendor, rawName)
+		}
+		if name == "" {
+			name = fmt.Sprintf("%s Graphics [%s:%s]", vendor, venUpper, devUpper)
+		}
+
+		// 2. Kernel driver & version
+		driver := ""
+		if link, err := os.Readlink(filepath.Join(c.dir, "driver")); err == nil {
+			driver = filepath.Base(link)
+		}
+		driverVer := ""
+		if smi, ok := nvSMI[c.bdf]; ok && smi.driverVer != "" {
+			driverVer = smi.driverVer
+		}
+		if driverVer == "" && (driver == "nvidia" || vendorKey == "nvidia") && nvProcVer != "" {
+			driverVer = nvProcVer
+		}
+		if driverVer == "" && driver != "" {
+			driverVer = readTrimmedFile(filepath.Join("/sys/module", strings.ReplaceAll(driver, "-", "_"), "version"))
+		}
+		if driverVer == "" && driver != "" {
+			shortKernel := kernelVer
+			if idx := strings.IndexByte(shortKernel, '-'); idx > 0 {
+				shortKernel = shortKernel[:idx]
+			}
+			if shortKernel != "" {
+				driverVer = "kernel " + shortKernel
+			}
+		}
+
+		// 3. DRM render node, internal panel link, & external outputs
+		drmInfo := probeDRMForPCI(c.dir)
+		if drmInfo.anyEnabled {
+			anyEnabledOutput = true
+		}
+		bootVGA := readTrimmedFile(filepath.Join(c.dir, "boot_vga")) == "1"
+
+		// 4. VRAM detection
+		var vram uint64
+		if rawVRAM := readTrimmedFile(filepath.Join(c.dir, "mem_info_vram_total")); rawVRAM != "" {
+			vram, _ = strconv.ParseUint(rawVRAM, 10, 64)
+		}
+		if vram == 0 {
+			if smi, ok := nvSMI[c.bdf]; ok && smi.vramBytes > 0 {
+				vram = smi.vramBytes
+			}
+		}
+		isDiscrete := isLikelyDiscreteGPU(vendorKey, name, vram)
+		if vram == 0 && isDiscrete {
+			vram = estimateDiscreteBARBytes(filepath.Join(c.dir, "resource"))
+		}
+
+		// 5. Companion functions on the same PCI slot (e.g. 0000:01:00.1 Audio) & IOMMU group
+		companions := findCompanionFunctions(c.bdf)
+		iommuGroup, isolated, peers := inspectIOMMUGroup(c.dir, c.bdf)
+
+		gpus = append(gpus, model.GPUDevice{
+			Name:               name,
+			Vendor:             vendor,
+			VendorKey:          vendorKey,
+			VendorID:           venUpper,
+			DeviceID:           devUpper,
+			InstanceID:         c.bdf,
+			LocationPath:       c.bdf,
+			VRAMBytes:          vram,
+			VRAMDisplay:        formatVRAM(vram),
+			KernelDriver:       driver,
+			DriverVersion:      driverVer,
+			DriverProvider:     vendor,
+			IOMMUGroup:         iommuGroup,
+			IOMMUGroupIsolated: isolated,
+			IOMMUGroupPeers:    peers,
+			CompanionDevices:   companions,
+			RenderNode:         drmInfo.renderNode,
+			ConnectedOutputs:   drmInfo.connected,
+			ExternalPorts:      drmInfo.externalPorts,
+			HasInternalPanel:   drmInfo.hasInternalPanel,
+			Status:             "OK",
+			IsPrimaryDisplay:   drmInfo.anyEnabled || bootVGA,
+			IsDiscrete:         isDiscrete,
+		})
+	}
+
+	// If one GPU has a live enabled panel, refine IsPrimaryDisplay so an idle boot_vga isn't mislabeled
+	if anyEnabledOutput {
+		for i := range gpus {
+			if len(gpus[i].ConnectedOutputs) == 0 && gpus[i].IsDiscrete {
+				// Keep boot_vga if it actually has outputs, otherwise non-connected discrete GPU is secondary
+				bootVGA := readTrimmedFile(filepath.Join("/sys/bus/pci/devices", gpus[i].LocationPath, "boot_vga")) == "1"
+				if !bootVGA {
+					gpus[i].IsPrimaryDisplay = false
+				}
+			}
+		}
+	}
+
+	// Sort discrete GPUs first so passthrough targets lead the list
+	sort.SliceStable(gpus, func(i, j int) bool {
+		if gpus[i].IsDiscrete != gpus[j].IsDiscrete {
+			return gpus[i].IsDiscrete
+		}
+		if gpus[i].IsPrimaryDisplay != gpus[j].IsPrimaryDisplay {
+			return !gpus[i].IsPrimaryDisplay
+		}
+		return gpus[i].LocationPath < gpus[j].LocationPath
+	})
+	for i := range gpus {
+		gpus[i].Index = i
+	}
+
+	return gpus
+}
+
+type pciDRMInfo struct {
+	renderNode       string
+	connected        []string
+	externalPorts    []string
+	hasInternalPanel bool
+	anyEnabled       bool
+}
+
+func probeDRMForPCI(pciDir string) pciDRMInfo {
+	var out pciDRMInfo
+	drmDir := filepath.Join(pciDir, "drm")
+	entries, err := os.ReadDir(drmDir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasPrefix(n, "renderD") {
+			out.renderNode = "/dev/dri/" + n
+			continue
+		}
+		if strings.HasPrefix(n, "card") && !strings.Contains(n, "-") {
+			cardDir := filepath.Join(drmDir, n)
+			sub, _ := os.ReadDir(cardDir)
+			for _, s := range sub {
+				sn := s.Name()
+				if !strings.HasPrefix(sn, n+"-") {
+					continue
+				}
+				rawPort := strings.TrimPrefix(sn, n+"-")
+				cleanPort := strings.ReplaceAll(rawPort, "-", " ")
+				upperPort := strings.ToUpper(rawPort)
+				isInternal := strings.HasPrefix(upperPort, "EDP") || strings.HasPrefix(upperPort, "LVDS") || strings.HasPrefix(upperPort, "DSI")
+				if isInternal {
+					out.hasInternalPanel = true
+				} else {
+					out.externalPorts = append(out.externalPorts, cleanPort)
+				}
+				status := readTrimmedFile(filepath.Join(cardDir, sn, "status"))
+				enabled := readTrimmedFile(filepath.Join(cardDir, sn, "enabled"))
+				if status == "connected" {
+					out.connected = append(out.connected, cleanPort)
+				}
+				if enabled == "enabled" {
+					out.anyEnabled = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+func probeLinuxDisplayMux(gpus []model.GPUDevice, mods map[string]bool) model.DisplayMuxInfo {
+	var igpu, dgpu *model.GPUDevice
+	var panelOwner string
+	anyInternalPanel := false
+
+	for i := range gpus {
+		g := &gpus[i]
+		if g.HasInternalPanel {
+			anyInternalPanel = true
+		}
+		if g.IsDiscrete && dgpu == nil {
+			dgpu = g
+		}
+		if !g.IsDiscrete && g.VendorID != "" && igpu == nil {
+			igpu = g
+		}
+		for _, conn := range g.ConnectedOutputs {
+			u := strings.ToUpper(conn)
+			if strings.HasPrefix(u, "EDP") || strings.HasPrefix(u, "LVDS") || strings.HasPrefix(u, "DSI") {
+				panelOwner = fmt.Sprintf("%s (%s)", g.Vendor, conn)
+			}
+		}
+	}
+
+	bats, _ := filepath.Glob("/sys/class/power_supply/BAT*")
+	chassis := readTrimmedFile("/sys/class/dmi/id/chassis_type")
+	isLaptop := anyInternalPanel || len(bats) > 0 || chassis == "8" || chassis == "9" || chassis == "10" || chassis == "14"
+
+	info := model.DisplayMuxInfo{
+		Applicable:         len(gpus) > 0,
+		IsLaptop:           isLaptop,
+		InternalPanelOwner: panelOwner,
+	}
+	if dgpu != nil && len(dgpu.ExternalPorts) > 0 {
+		info.DGPUWiredPorts = dgpu.ExternalPorts
+	}
+
+	var signals []string
+	dualEDP := igpu != nil && dgpu != nil && igpu.HasInternalPanel && dgpu.HasInternalPanel
+	if dualEDP {
+		signals = append(signals, "Dual eDP panel links")
+	}
+
+	nvWMIEC := mods["nvidia_wmi_ec_backlight"] ||
+		dirExists("/sys/bus/wmi/drivers/nvidia-wmi-ec-backlight") ||
+		dirExists("/sys/class/backlight/nvidia_wmi_ec_backlight") ||
+		wmiGUIDExists("603E9613-EF25-4338-A3D0-C46177516DB7")
+	if nvWMIEC {
+		signals = append(signals, "NVIDIA WMI EC Backlight")
+	}
+
+	asusMuxPath := "/sys/devices/platform/asus-nb-wmi/gpu_mux_mode"
+	asusMux := fileExists(asusMuxPath)
+	if asusMux {
+		signals = append(signals, "ASUS WMI MUX")
+	}
+
+	legionMux := (dirExists("/sys/bus/wmi/drivers/lenovo_wmi_gamezone") || dirExists("/sys/kernel/legion_laptop")) && dgpu != nil
+	if legionMux {
+		signals = append(signals, "Lenovo Legion WMI")
+	}
+
+	msiMux := fileExists("/sys/devices/platform/msi-ec/gpu_mode")
+	if msiMux {
+		signals = append(signals, "MSI EC GPU MUX")
+	}
+
+	vgaSwitcheroo := fileExists("/sys/kernel/debug/vgaswitcheroo/switch") || dirExists("/sys/bus/pnp/drivers/apple-gmux")
+	if vgaSwitcheroo {
+		signals = append(signals, "Kernel VGA Switcheroo")
+	}
+
+	info.Signals = signals
+	info.DMUXSupported = dualEDP || nvWMIEC
+	info.MUXSupported = info.DMUXSupported || asusMux || legionMux || msiMux || vgaSwitcheroo ||
+		(isLaptop && igpu == nil && dgpu != nil && dgpu.HasInternalPanel)
+
+	if !isLaptop {
+		info.MUXStatus = "Not Needed (Desktop)"
+		info.DMUXStatus = "Not Needed (Desktop)"
+		info.ActiveRoute = "Direct PCIe"
+		return info
+	}
+
+	if info.MUXSupported {
+		info.MUXStatus = "Supported"
+	} else {
+		info.MUXStatus = "Not Detected (MUXless)"
+	}
+
+	if info.DMUXSupported {
+		info.DMUXStatus = "Supported (Advanced Optimus)"
+	} else {
+		info.DMUXStatus = "Not Detected"
+	}
+
+	switch {
+	case dgpu != nil && dgpu.IsPrimaryDisplay && dgpu.HasInternalPanel && (igpu == nil || !igpu.IsPrimaryDisplay):
+		info.ActiveRoute = "Discrete Mode (dGPU Panel)"
+	case igpu != nil && dgpu != nil:
+		info.ActiveRoute = "Hybrid Mode (iGPU Panel)"
+	case igpu != nil:
+		info.ActiveRoute = "Integrated Only"
+	default:
+		info.ActiveRoute = "Single GPU"
+	}
+
+	return info
+}
+
+func wmiGUIDExists(targetGUID string) bool {
+	entries, err := os.ReadDir("/sys/bus/wmi/devices")
+	if err != nil {
+		return false
+	}
+	upper := strings.ToUpper(targetGUID)
+	for _, e := range entries {
+		if strings.HasPrefix(strings.ToUpper(e.Name()), upper) {
+			return true
+		}
+	}
+	return false
+}
+
+func findCompanionFunctions(bdf string) []string {
+	dotIdx := strings.LastIndexByte(bdf, '.')
+	if dotIdx <= 0 {
+		return nil
+	}
+	slotPrefix := bdf[:dotIdx+1]
+	matches, _ := filepath.Glob("/sys/bus/pci/devices/" + slotPrefix + "*")
+	var out []string
+	for _, m := range matches {
+		peerBDF := strings.ToLower(filepath.Base(m))
+		if peerBDF == bdf {
+			continue
+		}
+		ven := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(m, "vendor"))), "0x")
+		dev := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(m, "device"))), "0x")
+		cls := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(m, "class"))), "0x")
+		drv := ""
+		if link, err := os.Readlink(filepath.Join(m, "driver")); err == nil {
+			drv = filepath.Base(link)
+		}
+		kind := pciClassShortLabel(cls)
+		shortBDF := strings.TrimPrefix(peerBDF, "0000:")
+		desc := fmt.Sprintf("%s %s [%s:%s]", shortBDF, kind, ven, dev)
+		if drv != "" {
+			desc += " (" + drv + ")"
+		}
+		out = append(out, desc)
+	}
+	return out
+}
+
+func inspectIOMMUGroup(pciDir, bdf string) (groupNum int, isolated bool, peers []string) {
+	link, err := os.Readlink(filepath.Join(pciDir, "iommu_group"))
+	if err != nil {
+		return -1, false, nil
+	}
+	g, err := strconv.Atoi(filepath.Base(link))
+	if err != nil {
+		return -1, false, nil
+	}
+
+	slotPrefix := bdf
+	if dot := strings.LastIndexByte(bdf, '.'); dot > 0 {
+		slotPrefix = bdf[:dot+1]
+	}
+
+	devEntries, err := os.ReadDir(filepath.Join("/sys/kernel/iommu_groups", strconv.Itoa(g), "devices"))
+	if err != nil {
+		return g, true, nil
+	}
+
+	for _, e := range devEntries {
+		peerBDF := strings.ToLower(e.Name())
+		if peerBDF == bdf || strings.HasPrefix(peerBDF, slotPrefix) {
+			continue
+		}
+		peerDir := filepath.Join("/sys/bus/pci/devices", peerBDF)
+		cls := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(peerDir, "class"))), "0x")
+		// Ignore PCIe root ports / bridges (0604xx) when checking endpoint isolation
+		if strings.HasPrefix(cls, "0604") {
+			continue
+		}
+		ven := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(peerDir, "vendor"))), "0x")
+		dev := strings.TrimPrefix(strings.ToLower(readTrimmedFile(filepath.Join(peerDir, "device"))), "0x")
+		peers = append(peers, fmt.Sprintf("%s %s [%s:%s]", strings.TrimPrefix(peerBDF, "0000:"), pciClassShortLabel(cls), ven, dev))
+	}
+	return g, len(peers) == 0, peers
+}
+
+func pciClassShortLabel(cls string) string {
+	switch {
+	case strings.HasPrefix(cls, "0403"):
+		return "Audio"
+	case strings.HasPrefix(cls, "0c03"):
+		return "USB"
+	case strings.HasPrefix(cls, "0c80"):
+		return "USB-C UCSI"
+	case strings.HasPrefix(cls, "0108"):
+		return "NVMe"
+	case strings.HasPrefix(cls, "0200"):
+		return "Ethernet"
+	case strings.HasPrefix(cls, "0280"):
+		return "Wi-Fi"
+	default:
+		return "PCI Device"
+	}
+}
+
+func estimateDiscreteBARBytes(resourcePath string) uint64 {
+	f, err := os.Open(resourcePath)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	var maxPrefetch uint64
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 3 {
+			continue
+		}
+		start, err1 := strconv.ParseUint(strings.TrimPrefix(fields[0], "0x"), 16, 64)
+		end, err2 := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64)
+		flags, err3 := strconv.ParseUint(strings.TrimPrefix(fields[2], "0x"), 16, 64)
+		if err1 != nil || err2 != nil || err3 != nil || end <= start {
+			continue
+		}
+		// IORESOURCE_PREFETCH = 0x00002000
+		if (flags & 0x2000) != 0 {
+			sz := (end - start) + 1
+			if sz > maxPrefetch {
+				maxPrefetch = sz
+			}
+		}
+	}
+	// Only trust BAR size when >= 512 MiB (ignores 256 MiB ReBAR-disabled apertures)
+	if maxPrefetch >= 512*1024*1024 {
+		return maxPrefetch
+	}
+	return 0
+}
+
+func lookupPCIDeviceNames(neededVendors map[string]bool) map[string]string {
+	result := make(map[string]string)
+	paths := []string{
+		"/usr/share/hwdata/pci.ids",
+		"/usr/share/misc/pci.ids",
+		"/usr/share/pci.ids",
+	}
+	var f *os.File
+	for _, p := range paths {
+		if fh, err := os.Open(p); err == nil {
+			f = fh
+			break
+		}
+	}
+	if f == nil {
+		return result
+	}
+	defer f.Close()
+
+	currentVendor := ""
+	activeVendor := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		// Stop once PCI device classes section starts ("C 00 ...")
+		if len(line) > 2 && line[0] == 'C' && line[1] == ' ' {
+			break
+		}
+		if line[0] != '\t' {
+			if len(line) >= 6 {
+				v := strings.ToLower(line[:4])
+				currentVendor = v
+				activeVendor = neededVendors[v]
+			}
+			continue
+		}
+		if !activeVendor {
+			continue
+		}
+		// Single tab = device line ("\t28e0  AD107M [GeForce RTX 4060 Max-Q / Mobile]")
+		if len(line) >= 7 && line[0] == '\t' && line[1] != '\t' {
+			dev := strings.ToLower(line[1:5])
+			desc := strings.TrimSpace(line[5:])
+			result[currentVendor+":"+dev] = desc
+		}
+	}
+	return result
+}
+
+var bracketModelRe = regexp.MustCompile(`\[([^\]]+)\]`)
+
+func cleanPCIGPUName(vendor, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	// If pci.ids has e.g. "AD107M [GeForce RTX 4060 Max-Q / Mobile]", prefer bracketed marketing name
+	if m := bracketModelRe.FindStringSubmatch(raw); len(m) == 2 {
+		inner := strings.TrimSpace(m[1])
+		if len(inner) >= 6 {
+			raw = inner
+		}
+	}
+	if vendor != "" && vendor != "Virtual / Other" && !strings.HasPrefix(strings.ToLower(raw), strings.ToLower(vendor)) {
+		return vendor + " " + raw
+	}
+	return raw
+}
+
+func readNvidiaProcModel(bdf string) string {
+	// /proc/driver/nvidia/gpus/0000:01:00.0/information
+	paths, _ := filepath.Glob("/proc/driver/nvidia/gpus/*/information")
+	for _, p := range paths {
+		dirBDF := normalizeBDF(filepath.Base(filepath.Dir(p)))
+		if dirBDF != bdf {
+			continue
+		}
+		data, err := readBoundedFile(p, 32*1024)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "Model:") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "Model:"))
+			}
+		}
+	}
+	return ""
+}
+
+func parseNvidiaProcVersion() string {
+	raw := readTrimmedFile("/proc/driver/nvidia/version")
+	if raw == "" {
+		return ""
+	}
+	re := regexp.MustCompile(`\b(\d{3}\.\d+(?:\.\d+)?)\b`)
+	if m := re.FindStringSubmatch(raw); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func probeLinuxVMs(ctx context.Context, procs linuxProcInfo) (type1 []model.VirtualMachine, other []model.VirtualMachine) {
+	seenNames := make(map[string]bool)
+
+	// 1. Proxmox VE QEMU VMs (qm list)
+	if qmBin, ok := trustedLinuxBinary("qm"); ok {
+		out, err := runBoundedCommand(ctx, 2*time.Second, qmBin, "list")
+		if err == nil {
+			sc := bufio.NewScanner(bytes.NewReader(out))
+			first := true
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if first || line == "" {
+					first = false
+					continue
+				}
+				fields := strings.Fields(line)
+				if len(fields) >= 4 {
+					vmid, name, status := fields[0], fields[1], fields[2]
+					mem, _ := strconv.ParseUint(fields[3], 10, 64)
+					seenNames[name] = true
+					type1 = append(type1, model.VirtualMachine{
+						ID:           vmid,
+						Name:         name,
+						Hypervisor:   "Proxmox KVM",
+						HypervisorID: "kvm",
+						Type:         "KVM Virtual Machine",
+						State:        capitalizeWord(status),
+						MemoryMB:     mem,
+					})
+				}
+			}
+		}
+	}
+
+	// 2. Libvirt VMs (virsh list --all)
+	if virshBin, ok := trustedLinuxBinary("virsh"); ok {
+		out, err := runBoundedCommand(ctx, 2*time.Second, virshBin, "list", "--all")
+		if err == nil {
+			sc := bufio.NewScanner(bytes.NewReader(out))
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" || strings.HasPrefix(line, "Id") || strings.HasPrefix(line, "---") {
+					continue
+				}
+				fields := strings.Fields(line)
+				if len(fields) >= 3 {
+					name := fields[1]
+					if seenNames[name] {
+						continue
+					}
+					seenNames[name] = true
+					state := strings.Join(fields[2:], " ")
+					type1 = append(type1, model.VirtualMachine{
+						Name:         name,
+						Hypervisor:   "Libvirt / KVM",
+						HypervisorID: "kvm",
+						Type:         "KVM Virtual Machine",
+						State:        capitalizeWord(state),
+					})
+				}
+			}
+		}
+	}
+
+	// 3. Direct running QEMU processes (catches VMs started without libvirt or unprivileged)
+	for i, argv := range procs.cmdlines {
+		name := fmt.Sprintf("qemu-vm-%d", i+1)
+		hasVFIO := false
+		for idx := 0; idx < len(argv); idx++ {
+			if argv[idx] == "-name" && idx+1 < len(argv) {
+				raw := strings.Split(argv[idx+1], ",")[0]
+				raw = strings.TrimPrefix(raw, "guest=")
+				if raw != "" {
+					name = raw
+				}
+			}
+			if strings.Contains(argv[idx], "vfio-pci") {
+				hasVFIO = true
+			}
+		}
+		if seenNames[name] {
+			continue
+		}
+		seenNames[name] = true
+		gpuMode := "None"
+		if hasVFIO {
+			gpuMode = "VFIO PCIe Passthrough"
+		}
+		type1 = append(type1, model.VirtualMachine{
+			Name:              name,
+			Hypervisor:        "QEMU / KVM",
+			HypervisorID:      "kvm",
+			Type:              "KVM Virtual Machine",
+			State:             "Running",
+			GPUAttached:       hasVFIO,
+			GPUAttachmentMode: gpuMode,
+		})
+	}
+
+	// 4. VirtualBox VMs (if installed)
+	vboxBin, ok := trustedLinuxBinary("VBoxManage")
+	if !ok {
+		vboxBin, ok = trustedLinuxBinary("vboxmanage")
+	}
+	if ok {
+		out, err := runBoundedCommand(ctx, 2*time.Second, vboxBin, "list", "vms")
+		if err == nil {
+			re := regexp.MustCompile(`^"([^"]+)"\s+\{([^}]+)\}`)
+			sc := bufio.NewScanner(bytes.NewReader(out))
+			for sc.Scan() {
+				if m := re.FindStringSubmatch(strings.TrimSpace(sc.Text())); len(m) == 3 {
+					other = append(other, model.VirtualMachine{
+						Name:         m[1],
+						ID:           m[2],
+						Hypervisor:   "VirtualBox",
+						HypervisorID: "vbox",
+						Type:         "Type-2 VM",
+						State:        "Registered",
+					})
+				}
+			}
+		}
+	}
+
+	return type1, other
+}
+
+func parseOSRelease(path string) map[string]string {
+	m := make(map[string]string)
+	f, err := os.Open(path)
+	if err != nil {
+		return m
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			m[k] = strings.Trim(v, `"'`)
+		}
+	}
+	return m
+}
+
+func procMountsHas(fsType string) bool {
+	data, err := readBoundedFile("/proc/mounts", 256*1024)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(data), " "+fsType+" ")
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func readTrimmedFile(path string) string {
+	b, err := readBoundedFile(path, 64*1024)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func dirExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
+// trustedLinuxBinary resolves an executable strictly inside standard root-owned
+// system directories (never from CWD or user-modifiable $PATH) and verifies file
+// ownership and permissions to prevent privilege escalation when run via sudo/root.
+func trustedLinuxBinary(name string) (string, bool) {
+	if name == "" || strings.ContainsRune(name, '/') {
+		return "", false
+	}
+	isRoot := os.Geteuid() == 0
+	for _, dir := range []string{"/usr/sbin", "/usr/bin", "/sbin", "/bin"} {
+		cand := filepath.Join(dir, name)
+		resolved, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			continue
+		}
+		st, err := os.Stat(resolved)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		// Reject group-writable or world-writable binaries
+		if st.Mode().Perm()&0o022 != 0 {
+			continue
+		}
+		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+			// Must be owned by root (or unmapped nobody 65534 only inside unprivileged userns)
+			if sys.Uid != 0 && (isRoot || sys.Uid != 65534) {
+				continue
+			}
+		}
+		return resolved, true
+	}
+	return "", false
+}
+
+func commandExists(name string) bool {
+	_, ok := trustedLinuxBinary(name)
+	return ok
+}
+
+type capBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *capBuffer) Write(p []byte) (int, error) {
+	orig := len(p)
+	rem := c.max - c.buf.Len()
+	if rem <= 0 {
+		return orig, nil
+	}
+	if len(p) > rem {
+		p = p[:rem]
+	}
+	_, _ = c.buf.Write(p)
+	return orig, nil
+}
+
+func runBoundedCommand(ctx context.Context, timeout time.Duration, binPath string, args ...string) ([]byte, error) {
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(tctx, binPath, args...)
+	cmd.Env = sanitizedExecEnv()
+	out := &capBuffer{max: 2 * 1024 * 1024}
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return out.buf.Bytes(), nil
+}
+
+func sanitizedExecEnv() []string {
+	var clean []string
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "PATH=") {
+			continue
+		}
+		clean = append(clean, kv)
+	}
+	clean = append(clean, "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C")
+	return clean
+}
+
+// sanitizeKernelCmdline strips disk UUIDs, LUKS keys, and unrelated boot secrets
+// before storing kernel_cmdline in exported JSON reports, keeping only GPU,
+// IOMMU, PCIe, and hypervisor parameters.
+func sanitizeKernelCmdline(raw string) string {
+	allowedPrefixes := []string{
+		"intel_iommu", "amd_iommu", "iommu",
+		"vfio", "kvm", "pcie_acs_override",
+		"nvidia", "nouveau", "amdgpu", "radeon", "i915", "xe.",
+		"video=", "nomodeset", "efifb", "simpledrm",
+		"rd.driver.pre", "module_blacklist", "modprobe.blacklist",
+	}
+	var kept []string
+	for _, tok := range strings.Fields(raw) {
+		lower := strings.ToLower(tok)
+		for _, pref := range allowedPrefixes {
+			if lower == pref || strings.HasPrefix(lower, pref+"=") || strings.HasPrefix(lower, pref+".") || strings.HasPrefix(lower, pref) {
+				kept = append(kept, tok)
+				break
+			}
+		}
+	}
+	return strings.Join(kept, " ")
+}
+
+func boolState(cond bool, t, f string) string {
+	if cond {
+		return t
+	}
+	return f
+}
+
+func capitalizeWord(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
