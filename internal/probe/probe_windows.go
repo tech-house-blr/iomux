@@ -134,6 +134,7 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 
 	// Build GPUs by merging WMI Win32_VideoController, PnP LocationPaths, Registry 64-bit VRAM, and GPU-P partitionable list
 	gpus := mergeWindowsGPUs(psData, regGPUs)
+	monitors := probeWindowsMonitors(gpus, runningProcs)
 	muxInfo := probeWindowsDisplayMux(gpus, psData, runningProcs)
 
 	// Build Type-1 VMs (Hyper-V VMs + WSL 2 Lightweight Utility VMs) and Other VMs (VirtualBox / VMware)
@@ -220,6 +221,7 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 		Type1VMs:      type1VMs,
 		OtherVMs:      otherVMs,
 		GPUs:          gpus,
+		Monitors:      monitors,
 		DisplayMux:    muxInfo,
 		WSL:           wslInfo,
 		ProbeWarnings: warnings,
@@ -570,6 +572,55 @@ func hasRunningWSL2(w model.WSLInfo) bool {
 		}
 	}
 	return false
+}
+
+func probeWindowsMonitors(gpus []model.GPUDevice, procs map[string]bool) []model.MonitorEntry {
+	var monitors []model.MonitorEntry
+	for _, g := range gpus {
+		lower := strings.ToLower(g.Name)
+		isVirtual := g.VendorID == "" || strings.Contains(lower, "virtual") || strings.Contains(lower, "parsec") || strings.Contains(lower, "indirect") || strings.Contains(lower, "spacedesk") || strings.Contains(lower, "idd")
+		for _, d := range g.AttachedDisplays {
+			if isVirtual {
+				monitors = append(monitors, model.MonitorEntry{
+					Name:           g.Name,
+					ConnectionType: "Network",
+					Port:           "Indirect Display (IDD)",
+					Resolution:     d.Resolution,
+					Status:         d.Status,
+					GPUName:        "Virtual / Network Display",
+					GPUVendorKey:   "generic",
+					CanGPUSwitch:   false,
+					SwitchNote:     "GPU switch not possible (virtual/network display is not wired to a PCIe GPU)",
+				})
+				continue
+			}
+			monitors = append(monitors, model.MonitorEntry{
+				Name:           d.Name,
+				ConnectionType: "Physical",
+				Port:           d.Port,
+				Resolution:     d.Resolution,
+				Status:         d.Status,
+				GPUName:        g.Name,
+				GPUVendorKey:   g.VendorKey,
+				GPUBDF:         g.LocationPath,
+				CanGPUSwitch:   true,
+				SwitchNote:     "Wired to " + g.Name,
+			})
+		}
+	}
+	if procs["sunshine.exe"] {
+		monitors = append(monitors, model.MonitorEntry{
+			Name:           "Sunshine / Moonlight Stream",
+			ConnectionType: "Network",
+			Port:           "Network Stream",
+			Status:         "Streaming",
+			GPUName:        "Network / Software",
+			GPUVendorKey:   "generic",
+			CanGPUSwitch:   false,
+			SwitchNote:     "GPU switch not possible (network monitor has no physical PCIe display wire)",
+		})
+	}
+	return monitors
 }
 
 func probeWindowsDisplayMux(gpus []model.GPUDevice, ps *psBatchPayload, procs map[string]bool) model.DisplayMuxInfo {

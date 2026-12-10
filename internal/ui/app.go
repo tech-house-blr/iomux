@@ -21,6 +21,7 @@ import (
 	"gioui.org/widget/material"
 
 	"github.com/alphacfter/iomux/internal/assets"
+	"github.com/alphacfter/iomux/internal/bootcfg"
 	"github.com/alphacfter/iomux/internal/model"
 	"github.com/alphacfter/iomux/internal/probe"
 )
@@ -30,6 +31,7 @@ type activeTab int
 const (
 	tabOverview activeTab = iota
 	tabGPUs
+	tabIOMMU
 	tabVMs
 )
 
@@ -38,34 +40,51 @@ type App struct {
 	window *app.Window
 	theme  *material.Theme
 
-	mu        sync.RWMutex
-	report    *model.SystemReport
-	loading   bool
-	exporting bool
-	loadErr   string
-	toastMsg  string
+	mu                sync.RWMutex
+	report            *model.SystemReport
+	loading           bool
+	exporting         bool
+	iommuApplying     bool
+	iommuMsg          string
+	iommuErr          bool
+	gpuSwitching      bool
+	gpuSwitchingIdx   int
+	gpuSwitchMsg      string
+	gpuSwitchErr      bool
+	pendingSwitchGPU  int
+	pendingSwitchWarn string
+	loadErr           string
+	toastMsg          string
 
-	tab          activeTab
-	scrollList   widget.List
-	btnRefresh   widget.Clickable
-	btnExport    widget.Clickable
-	btnTabOver   widget.Clickable
-	btnTabGPUs   widget.Clickable
-	btnTabVMs    widget.Clickable
-	selectedVM   int
-	vmRowClicks  []widget.Clickable
-	vmExpandAnim []float32
-	vmLastAnim   time.Time
+	tab           activeTab
+	scrollList    widget.List
+	btnRefresh    widget.Clickable
+	btnExport     widget.Clickable
+	btnTabOver    widget.Clickable
+	btnTabGPUs    widget.Clickable
+	btnTabIOMMU   widget.Clickable
+	btnTabVMs     widget.Clickable
+	btnIOMMUOn    widget.Clickable
+	btnIOMMUOff   widget.Clickable
+	gpuSwitchBtns []widget.Clickable
+	btnGPUConfirm widget.Clickable
+	btnGPUCancel  widget.Clickable
+	selectedVM    int
+	vmRowClicks   []widget.Clickable
+	vmExpandAnim  []float32
+	vmLastAnim    time.Time
 }
 
 // NewApp creates the native Gio application controller.
 func NewApp(w *app.Window) *App {
 	a := &App{
-		window:     w,
-		theme:      newDarkTheme(),
-		loading:    true,
-		tab:        tabOverview,
-		selectedVM: -1,
+		window:           w,
+		theme:            newDarkTheme(),
+		loading:          true,
+		tab:              tabOverview,
+		selectedVM:       -1,
+		gpuSwitchingIdx:  -1,
+		pendingSwitchGPU: -1,
 	}
 	a.scrollList.Axis = layout.Vertical
 	return a
@@ -157,6 +176,180 @@ func (a *App) exportSnapshot() {
 	}()
 }
 
+func (a *App) applyIOMMUChange(enable bool) {
+	a.mu.Lock()
+	rep := a.report
+	if rep == nil || a.iommuApplying || !rep.IOMMU.CanModify {
+		a.mu.Unlock()
+		return
+	}
+	bootMgr := rep.IOMMU.BootManager
+	cfgPath := rep.IOMMU.ConfigPath
+	cpuVendor := rep.CPU.Vendor
+	a.iommuApplying = true
+	a.iommuMsg = ""
+	a.iommuErr = false
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+
+	go func() {
+		msg, err := bootcfg.ApplyIOMMU(context.Background(), bootMgr, cfgPath, cpuVendor, enable)
+		a.mu.Lock()
+		a.iommuApplying = false
+		if err != nil {
+			if errors.Is(err, bootcfg.ErrAuthCancelled) {
+				a.iommuMsg = "Authentication cancelled; no bootloader changes made."
+				a.iommuErr = false
+			} else {
+				a.iommuMsg = "Failed to update bootloader: " + err.Error()
+				a.iommuErr = true
+			}
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+		a.iommuMsg = msg
+		a.iommuErr = false
+		a.mu.Unlock()
+		a.triggerAudit()
+	}()
+}
+
+func desiredGPUSwitchToVFIO(gpu model.GPUDevice) bool {
+	return !gpu.VFIOBootStaged
+}
+
+func (a *App) requestGPUSwitch(idx int) {
+	a.mu.Lock()
+	rep := a.report
+	if rep == nil || a.gpuSwitching || idx < 0 || idx >= len(rep.GPUs) {
+		a.mu.Unlock()
+		return
+	}
+	gpu := rep.GPUs[idx]
+	toVFIO := desiredGPUSwitchToVFIO(gpu)
+
+	a.gpuSwitchMsg = ""
+	a.gpuSwitchErr = false
+	a.pendingSwitchGPU = -1
+	a.pendingSwitchWarn = ""
+
+	if !strings.EqualFold(rep.Host.OS, "linux") {
+		a.gpuSwitchMsg = "VFIO GPU driver switching is only supported on Linux hosts."
+		a.gpuSwitchErr = true
+		a.mu.Unlock()
+		return
+	}
+
+	if toVFIO && !rep.CPU.IOMMUAvailable {
+		a.gpuSwitchMsg = "Enable IOMMU in the IOMMU tab and reboot before switching a GPU to vfio_pci."
+		a.gpuSwitchErr = true
+		a.mu.Unlock()
+		return
+	}
+
+	// Evaluate single-monitor, multi-monitor, and shared-IOMMU edge cases before unbinding
+	if toVFIO {
+		var thisPorts []string
+		for _, d := range gpu.AttachedDisplays {
+			thisPorts = append(thisPorts, d.Port)
+		}
+		var otherPorts []string
+		for j, og := range rep.GPUs {
+			if j == idx {
+				continue
+			}
+			for _, d := range og.AttachedDisplays {
+				otherPorts = append(otherPorts, d.Port+" ("+og.Vendor+")")
+			}
+		}
+
+		var warnings []string
+		switch {
+		case len(thisPorts) > 0 && len(otherPorts) == 0:
+			warnings = append(warnings, fmt.Sprintf(
+				"%s drives your only active monitor (%s). Switching to vfio_pci will disable local display output after reboot.",
+				strings.ReplaceAll(gpu.Name, "-", " "), strings.Join(thisPorts, ", "),
+			))
+		case len(thisPorts) > 0 && len(otherPorts) > 0:
+			warnings = append(warnings, fmt.Sprintf(
+				"Multi monitor notice: switching %s to vfio_pci will disconnect %s from Linux after reboot (desktop stays active on %s).",
+				strings.ReplaceAll(gpu.Name, "-", " "), strings.Join(thisPorts, ", "), strings.Join(otherPorts, ", "),
+			))
+		}
+		if gpu.IOMMUGroup >= 0 && !gpu.IOMMUGroupIsolated && len(gpu.IOMMUGroupPeers) > 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"IOMMU Group #%d is shared with: %s.",
+				gpu.IOMMUGroup, strings.Join(gpu.IOMMUGroupPeers, ", "),
+			))
+		}
+
+		if len(warnings) > 0 {
+			a.pendingSwitchGPU = idx
+			a.pendingSwitchWarn = strings.Join(warnings, " ")
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+	}
+
+	a.mu.Unlock()
+	a.executeGPUSwitch(idx, toVFIO)
+}
+
+func (a *App) executeGPUSwitch(idx int, toVFIO bool) {
+	a.mu.Lock()
+	rep := a.report
+	if rep == nil || a.gpuSwitching || idx < 0 || idx >= len(rep.GPUs) {
+		a.mu.Unlock()
+		return
+	}
+	bdf := rep.GPUs[idx].LocationPath
+	bootMgr := rep.Host.BootManager
+	bootCfg := rep.Host.BootManagerConfig
+	a.gpuSwitching = true
+	a.gpuSwitchingIdx = idx
+	a.pendingSwitchGPU = -1
+	a.pendingSwitchWarn = ""
+	a.gpuSwitchMsg = ""
+	a.gpuSwitchErr = false
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+
+	go func() {
+		msg, err := bootcfg.SwitchGPUDriver(context.Background(), bootMgr, bootCfg, bdf, toVFIO)
+		a.mu.Lock()
+		a.gpuSwitching = false
+		a.gpuSwitchingIdx = -1
+		if err != nil {
+			if errors.Is(err, bootcfg.ErrAuthCancelled) {
+				a.gpuSwitchMsg = "Authentication cancelled; VFIO configuration unchanged."
+				a.gpuSwitchErr = false
+			} else {
+				a.gpuSwitchMsg = "VFIO update failed: " + err.Error()
+				a.gpuSwitchErr = true
+			}
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+		a.gpuSwitchMsg = msg
+		a.gpuSwitchErr = false
+		a.mu.Unlock()
+		a.triggerAudit()
+	}()
+}
+
 func (a *App) setToast(msg string) {
 	a.mu.Lock()
 	a.toastMsg = msg
@@ -182,6 +375,16 @@ func (a *App) handleClicks(gtx layout.Context) {
 		a.tab = tabGPUs
 		a.scrollList.Position = layout.Position{}
 	}
+	if a.btnTabIOMMU.Clicked(gtx) {
+		a.tab = tabIOMMU
+		a.scrollList.Position = layout.Position{}
+	}
+	if a.btnIOMMUOn.Clicked(gtx) {
+		a.applyIOMMUChange(true)
+	}
+	if a.btnIOMMUOff.Clicked(gtx) {
+		a.applyIOMMUChange(false)
+	}
 	if a.btnTabVMs.Clicked(gtx) {
 		a.tab = tabVMs
 		a.selectedVM = -1
@@ -194,10 +397,32 @@ func (a *App) handleClicks(gtx layout.Context) {
 
 	a.mu.RLock()
 	vmTotal := 0
+	gpuTotal := 0
+	pendingIdx := a.pendingSwitchGPU
+	pendingToVFIO := true
 	if a.report != nil {
 		vmTotal = len(a.report.Type1VMs) + len(a.report.OtherVMs)
+		gpuTotal = len(a.report.GPUs)
+		if pendingIdx >= 0 && pendingIdx < gpuTotal {
+			pendingToVFIO = desiredGPUSwitchToVFIO(a.report.GPUs[pendingIdx])
+		}
 	}
 	a.mu.RUnlock()
+
+	if a.btnGPUCancel.Clicked(gtx) {
+		a.mu.Lock()
+		a.pendingSwitchGPU = -1
+		a.pendingSwitchWarn = ""
+		a.mu.Unlock()
+	}
+	if a.btnGPUConfirm.Clicked(gtx) && pendingIdx >= 0 && pendingIdx < gpuTotal {
+		a.executeGPUSwitch(pendingIdx, pendingToVFIO)
+	}
+	for i := range a.gpuSwitchBtns {
+		if i < gpuTotal && a.gpuSwitchBtns[i].Clicked(gtx) {
+			a.requestGPUSwitch(i)
+		}
+	}
 
 	if vmTotal > 0 {
 		if a.selectedVM >= vmTotal {
@@ -355,6 +580,10 @@ func (a *App) layoutTabs(gtx layout.Context, rep *model.SystemReport) layout.Dim
 			}),
 			layout.Rigid(layout.Spacer{Width: unit.Dp(22)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return tabItem(gtx, a.theme, &a.btnTabIOMMU, "IOMMU", a.tab == tabIOMMU)
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(22)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return tabItem(gtx, a.theme, &a.btnTabVMs, fmt.Sprintf("VMs (%d)", vmCount), a.tab == tabVMs)
 			}),
 		)
@@ -376,6 +605,8 @@ func (a *App) layoutBody(gtx layout.Context, rep *model.SystemReport) layout.Dim
 		items = a.overviewSections(rep)
 	case tabGPUs:
 		items = a.gpusSections(rep)
+	case tabIOMMU:
+		items = a.iommuSections(rep)
 	case tabVMs:
 		items = a.vmsSections(rep)
 	}
@@ -410,13 +641,21 @@ func (a *App) overviewSections(rep *model.SystemReport) []layout.Widget {
 		})
 	}
 
-	// 3. Detected GPUs Quick Summary
+	// 3. Monitors (Physical GPU-wired + Virtual / Network displays)
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, fmt.Sprintf("Monitors (%d)", len(rep.Monitors)))
+	})
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return a.layoutMonitorsList(gtx, rep.Monitors)
+	})
+
+	// 4. Detected GPUs Quick Summary
 	if len(rep.GPUs) > 0 {
 		items = append(items, func(gtx layout.Context) layout.Dimensions {
 			return sectionHeading(gtx, a.theme, "Detected Graphics Hardware")
 		})
 		items = append(items, func(gtx layout.Context) layout.Dimensions {
-			return a.layoutGPUOverviewList(gtx, rep.GPUs)
+			return a.layoutGPUOverviewList(gtx, rep)
 		})
 	}
 
@@ -658,12 +897,137 @@ func (a *App) layoutDisplayMuxCard(gtx layout.Context, m model.DisplayMuxInfo) l
 	})
 }
 
-func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) layout.Dimensions {
+func (a *App) layoutMonitorsList(gtx layout.Context, monitors []model.MonitorEntry) layout.Dimensions {
+	return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+		if len(monitors) == 0 {
+			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				l := material.Body2(a.theme, "No physical, virtual, or network monitors currently active.")
+				l.TextSize = unit.Sp(11.5)
+				l.Color = Palette.TextMuted
+				return l.Layout(gtx)
+			})
+		}
+
+		var rows []layout.FlexChild
+		for i, m := range monitors {
+			mon := m
+			if i > 0 {
+				rows = append(rows, layout.Rigid(divider))
+			}
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				badgeTxt := mon.ConnectionType
+				if mon.Port != "" {
+					badgeTxt += " · " + mon.Port
+				}
+				badgeFg := Palette.TextMuted
+				badgeBorder := Palette.Border
+				if mon.ConnectionType == "Network" || mon.ConnectionType == "Virtual" {
+					badgeFg = Palette.StatusAmber
+					badgeBorder = withAlpha(Palette.StatusAmber, 0x55)
+				}
+
+				sub := mon.SwitchNote
+				if mon.Resolution != "" {
+					if sub != "" {
+						sub += " · " + mon.Resolution
+					} else {
+						sub = mon.Resolution
+					}
+				}
+
+				stCol := Palette.StatusGreen
+				if mon.Status == "Standby" {
+					stCol = Palette.StatusAmber
+				} else if mon.Status != "Active" && mon.Status != "Streaming" {
+					stCol = Palette.StatusNeutral
+				}
+
+				switchLbl := "Hardware Wired"
+				switchCol := Palette.TextMuted
+				if !mon.CanGPUSwitch {
+					switchLbl = "No Physical GPU Wire"
+					switchCol = Palette.StatusAmber
+				}
+
+				return layout.Inset{Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return iconBox(gtx, assets.IconForGPUVendor(mon.GPUVendorKey), unit.Dp(36))
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											l := material.Body1(a.theme, mon.Name)
+											l.TextSize = unit.Sp(13)
+											l.Font.Weight = font.SemiBold
+											l.Color = Palette.TextPrimary
+											return l.Layout(gtx)
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return pillBadge(gtx, a.theme, badgeTxt, badgeFg, Palette.SurfaceHover, badgeBorder)
+										}),
+									)
+								}),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									l := material.Body2(a.theme, sub)
+									l.TextSize = unit.Sp(11)
+									l.Color = Palette.TextMuted
+									return l.Layout(gtx)
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical, Alignment: layout.End}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return statusLabel(gtx, a.theme, mon.Status, stCol)
+								}),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									l := material.Body2(a.theme, switchLbl)
+									l.TextSize = unit.Sp(10.5)
+									l.Color = switchCol
+									return l.Layout(gtx)
+								}),
+							)
+						}),
+					)
+				})
+			}))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+	})
+}
+
+func (a *App) layoutGPUOverviewList(gtx layout.Context, rep *model.SystemReport) layout.Dimensions {
+	gpus := rep.GPUs
+	isLinux := strings.EqualFold(rep.Host.OS, "linux")
+
+	if len(a.gpuSwitchBtns) < len(gpus) {
+		extra := make([]widget.Clickable, len(gpus)-len(a.gpuSwitchBtns))
+		a.gpuSwitchBtns = append(a.gpuSwitchBtns, extra...)
+	}
+
+	a.mu.RLock()
+	switching := a.gpuSwitching
+	switchingIdx := a.gpuSwitchingIdx
+	pendingIdx := a.pendingSwitchGPU
+	pendingWarn := a.pendingSwitchWarn
+	switchMsg := a.gpuSwitchMsg
+	switchErr := a.gpuSwitchErr
+	a.mu.RUnlock()
+
 	return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
 		var rows []layout.FlexChild
 		for i, g := range gpus {
+			idx := i
 			gpu := g
-			if i > 0 {
+			if idx > 0 {
 				rows = append(rows, layout.Rigid(divider))
 			}
 			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -678,25 +1042,34 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) 
 				if gpu.LocationPath != "" {
 					sub += " · " + gpu.LocationPath
 				}
-				if gpu.IsPrimaryDisplay {
-					sub += " · Host Display"
-				} else if gpu.IsDiscrete {
-					sub += " · Discrete GPU"
+				isVFIO := gpu.KernelDriver == "vfio-pci" || gpu.KernelDriver == "vfio_pci"
+				if !isVFIO {
+					if gpu.IsDiscrete {
+						sub += " · Discrete GPU"
+					} else {
+						sub += " · Integrated GPU"
+					}
 				}
 
 				monLabel, monDetail, monCol := formatGPUDisplayStatus(gpu)
-
-				statusTxt := ""
-				statusCol := Palette.StatusNeutral
-				if len(gpu.Readiness.Checks) > 0 {
-					statusTxt = gpu.Readiness.Checks[0].Status
-					statusCol = statusColor(statusTxt)
-				}
-
 				cleanName := strings.ReplaceAll(gpu.Name, "-", " ")
 
+				btnLbl := "Bind to VFIO"
+				switch {
+				case switching && switchingIdx == idx:
+					btnLbl = "Applying..."
+				case isVFIO && gpu.VFIOBootStaged:
+					btnLbl = "Return to Host"
+				case isVFIO && !gpu.VFIOBootStaged:
+					btnLbl = "Keep on VFIO"
+				case !isVFIO && gpu.VFIOBootStaged:
+					btnLbl = "Cancel VFIO"
+				default:
+					btnLbl = "Bind to VFIO"
+				}
+
 				return layout.Inset{Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					children := []layout.FlexChild{
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return iconBox(gtx, assets.IconForGPUVendor(gpu.VendorKey), unit.Dp(36))
 						}),
@@ -704,11 +1077,39 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) 
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									l := material.Body1(a.theme, cleanName)
-									l.TextSize = unit.Sp(13)
-									l.Font.Weight = font.SemiBold
-									l.Color = Palette.TextPrimary
-									return l.Layout(gtx)
+									titleRow := []layout.FlexChild{
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											l := material.Body1(a.theme, cleanName)
+											l.TextSize = unit.Sp(13)
+											l.Font.Weight = font.SemiBold
+											l.Color = Palette.TextPrimary
+											return l.Layout(gtx)
+										}),
+									}
+									if isVFIO {
+										titleRow = append(titleRow,
+											layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return pillBadge(gtx, a.theme, "VFIO Passthrough", Palette.StatusGreen, withAlpha(Palette.StatusGreen, 0x18), withAlpha(Palette.StatusGreen, 0x66))
+											}),
+										)
+									}
+									if gpu.VFIOBootStaged && !isVFIO {
+										titleRow = append(titleRow,
+											layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return pillBadge(gtx, a.theme, "VFIO Pending Reboot", Palette.StatusAmber, withAlpha(Palette.StatusAmber, 0x18), withAlpha(Palette.StatusAmber, 0x66))
+											}),
+										)
+									} else if !gpu.VFIOBootStaged && isVFIO {
+										titleRow = append(titleRow,
+											layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return pillBadge(gtx, a.theme, "Host Pending Reboot", Palette.StatusAmber, withAlpha(Palette.StatusAmber, 0x18), withAlpha(Palette.StatusAmber, 0x66))
+											}),
+										)
+									}
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, titleRow...)
 								}),
 								layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -720,8 +1121,8 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) 
 							)
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
-						layout.Flexed(0.62, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical, Alignment: layout.End}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return statusLabel(gtx, a.theme, monLabel, monCol)
 								}),
@@ -735,22 +1136,73 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) 
 								}),
 							)
 						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if statusTxt == "" {
-								return layout.Dimensions{}
-							}
-							return statusLabel(gtx, a.theme, statusTxt, statusCol)
-						}),
-					)
+					}
+
+					if isLinux && gpu.LocationPath != "" {
+						children = append(children,
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return flatButton(gtx, a.theme, &a.gpuSwitchBtns[idx], btnLbl, false)
+							}),
+						)
+					}
+
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 				})
 			}))
 		}
+
+		// Inline multi-monitor / single-display confirmation bar
+		if pendingIdx >= 0 && pendingIdx < len(gpus) && pendingWarn != "" {
+			rows = append(rows,
+				layout.Rigid(divider),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								l := material.Body2(a.theme, pendingWarn)
+								l.TextSize = unit.Sp(11.5)
+								l.Color = Palette.StatusAmber
+								return l.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return flatButton(gtx, a.theme, &a.btnGPUConfirm, "Confirm Bind", true)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return flatButton(gtx, a.theme, &a.btnGPUCancel, "Cancel", false)
+							}),
+						)
+					})
+				}),
+			)
+		} else if switchMsg != "" {
+			msgCol := Palette.StatusGreen
+			if switchErr {
+				msgCol = Palette.StatusRed
+			}
+			rows = append(rows,
+				layout.Rigid(divider),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						l := material.Body2(a.theme, switchMsg)
+						l.TextSize = unit.Sp(11.5)
+						l.Color = msgCol
+						return l.Layout(gtx)
+					})
+				}),
+			)
+		}
+
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
 }
 
 func formatGPUDisplayStatus(g model.GPUDevice) (label, detail string, col color.NRGBA) {
+	if g.KernelDriver == "vfio-pci" || g.KernelDriver == "vfio_pci" {
+		return "VFIO Passthrough", "Isolated · Ready for VM", Palette.StatusGreen
+	}
 	if len(g.AttachedDisplays) == 0 {
 		if len(g.ConnectedOutputs) > 0 {
 			return strings.Join(g.ConnectedOutputs, ", ") + " · Connected", "Monitor Hooked Up", Palette.StatusGreen
@@ -1102,6 +1554,277 @@ func (a *App) layoutGPUCard(gtx layout.Context, g model.GPUDevice) layout.Dimens
 			layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx, checkFlex...)
+			}),
+		)
+	})
+}
+
+func (a *App) iommuSections(rep *model.SystemReport) []layout.Widget {
+	var items []layout.Widget
+
+	if !rep.IOMMU.Applicable {
+		items = append(items, func(gtx layout.Context) layout.Dimensions {
+			return panel(gtx, layout.UniformInset(unit.Dp(18)), func(gtx layout.Context) layout.Dimensions {
+				l := material.Body2(a.theme, "Bootloader IOMMU kernel configuration applies to Linux hosts. On Windows, enable Intel VT d or AMD IOMMU in UEFI BIOS.")
+				l.Color = Palette.TextMuted
+				return l.Layout(gtx)
+			})
+		})
+		return items
+	}
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return a.layoutIOMMUControlCard(gtx, rep)
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, fmt.Sprintf("Installed Kernels & Boot Entries (%d)", len(rep.IOMMU.Kernels)))
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+			if len(rep.IOMMU.Kernels) == 0 {
+				return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					l := material.Body2(a.theme, "No installed kernels discovered in /usr/lib/modules.")
+					l.Color = Palette.TextMuted
+					return l.Layout(gtx)
+				})
+			}
+
+			var rows []layout.FlexChild
+			for i, k := range rep.IOMMU.Kernels {
+				entry := k
+				if i > 0 {
+					rows = append(rows, layout.Rigid(divider))
+				}
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutKernelIOMMURow(gtx, entry)
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+
+	return items
+}
+
+func (a *App) layoutIOMMUControlCard(gtx layout.Context, rep *model.SystemReport) layout.Dimensions {
+	info := rep.IOMMU
+	a.mu.RLock()
+	applying := a.iommuApplying
+	statusMsg := a.iommuMsg
+	isErr := a.iommuErr
+	a.mu.RUnlock()
+
+	badgeText := "Inactive"
+	badgeCol := Palette.StatusAmber
+	summary := fmt.Sprintf("IOMMU is currently inactive. Click Enable IOMMU to add '%s' to %s via Polkit (creates a backup automatically).", info.RecommendedFlags, info.ConfigPath)
+
+	switch {
+	case info.RuntimeActive && !info.NeedsReboot:
+		badgeText = fmt.Sprintf("Active (%d Groups)", info.GroupCount)
+		badgeCol = Palette.StatusGreen
+		summary = fmt.Sprintf("IOMMU is active at runtime with %d isolation groups ready for VFIO PCIe passthrough.", info.GroupCount)
+	case info.ConfiguredGlobal && !info.RuntimeActive:
+		badgeText = "Configured (Reboot Required)"
+		badgeCol = Palette.StatusAmber
+		summary = fmt.Sprintf("IOMMU flags are written in %s. Reboot your machine and verify VT d / IOMMU is enabled in UEFI BIOS.", info.ConfigPath)
+	case !info.ConfiguredGlobal && info.RuntimeActive:
+		badgeText = "Disabled (Reboot Required)"
+		badgeCol = Palette.StatusAmber
+		summary = fmt.Sprintf("IOMMU flags were removed from %s. Reboot to apply the change.", info.ConfigPath)
+	}
+
+	title := info.CPUPlatform
+	if info.BootManager != "" {
+		title += " · " + info.BootManager
+	}
+
+	updateLbl := info.UpdateCommand
+	if updateLbl == "" {
+		updateLbl = "None"
+	}
+	cfgLbl := info.ConfigPath
+	if cfgLbl == "" {
+		cfgLbl = "Not Detected"
+	}
+
+	return panel(gtx, layout.UniformInset(unit.Dp(18)), func(gtx layout.Context) layout.Dimensions {
+		children := []layout.FlexChild{
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return iconBox(gtx, assets.IconAppLogo, unit.Dp(48))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, "IOMMU & BOOTLOADER CONTROL")
+										l.TextSize = unit.Sp(10.5)
+										l.Font.Weight = font.Bold
+										l.Color = Palette.TextMuted
+										return l.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return statusLabel(gtx, a.theme, badgeText, badgeCol)
+									}),
+								)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								l := material.H5(a.theme, title)
+								l.TextSize = unit.Sp(18)
+								l.Font.Weight = font.Bold
+								l.Color = Palette.TextPrimary
+								return l.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								l := material.Body2(a.theme, summary)
+								l.TextSize = unit.Sp(11.5)
+								l.Color = Palette.TextBody
+								return l.Layout(gtx)
+							}),
+						)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if !info.CanModify {
+							return layout.Dimensions{}
+						}
+						if info.ConfiguredGlobal {
+							lbl := "Disable IOMMU"
+							if applying {
+								lbl = "Applying..."
+							}
+							return flatButton(gtx, a.theme, &a.btnIOMMUOff, lbl, false)
+						}
+						lbl := "Enable IOMMU"
+						if applying {
+							lbl = "Applying..."
+						}
+						return flatButton(gtx, a.theme, &a.btnIOMMUOn, lbl, true)
+					}),
+				)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+			layout.Rigid(divider),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+					layout.Flexed(0.9, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "Boot Manager", info.BootManager, Palette.TextPrimary)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(1.1, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "Config File", cfgLbl, Palette.TextPrimary)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(1.15, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "IOMMU Parameters", info.RecommendedFlags, Palette.TextPrimary)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(0.95, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "Update Tool", updateLbl, Palette.TextPrimary)
+					}),
+				)
+			}),
+		}
+
+		if statusMsg != "" {
+			msgCol := Palette.StatusGreen
+			if isErr {
+				msgCol = Palette.StatusRed
+			}
+			children = append(children,
+				layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+				layout.Rigid(divider),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					l := material.Body2(a.theme, statusMsg)
+					l.TextSize = unit.Sp(11.5)
+					l.Color = msgCol
+					return l.Layout(gtx)
+				}),
+			)
+		}
+
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+	})
+}
+
+func (a *App) layoutKernelIOMMURow(gtx layout.Context, k model.KernelBootEntry) layout.Dimensions {
+	flagsTxt := k.IOMMUFlags
+	if flagsTxt == "" {
+		flagsTxt = "No IOMMU flags configured"
+	}
+	sub := k.Version
+	if k.BootManager != "" {
+		sub += " · " + k.BootManager
+	}
+	if k.ConfigSource != "" {
+		sub += " (" + k.ConfigSource + ")"
+	}
+
+	stCol := statusColor(k.IOMMUStatus)
+	if k.IOMMUStatus == "Disabled" {
+		stCol = Palette.StatusNeutral
+	}
+
+	return layout.Inset{Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return iconBox(gtx, assets.IconWSL, unit.Dp(34))
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								l := material.Body1(a.theme, k.Name)
+								l.TextSize = unit.Sp(13)
+								l.Font.Weight = font.SemiBold
+								l.Color = Palette.TextPrimary
+								return l.Layout(gtx)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if !k.IsRunning {
+									return layout.Dimensions{}
+								}
+								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return pillBadge(gtx, a.theme, "Running", Palette.StatusGreen, Palette.SurfaceHover, withAlpha(Palette.StatusGreen, 0x55))
+								})
+							}),
+						)
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						l := material.Body2(a.theme, sub)
+						l.TextSize = unit.Sp(11)
+						l.Color = Palette.TextMuted
+						return l.Layout(gtx)
+					}),
+				)
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+			layout.Flexed(0.65, func(gtx layout.Context) layout.Dimensions {
+				l := material.Body2(a.theme, flagsTxt)
+				l.TextSize = unit.Sp(11)
+				if k.IOMMUFlags != "" {
+					l.Color = Palette.TextBody
+				} else {
+					l.Color = Palette.TextDim
+				}
+				return l.Layout(gtx)
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return statusLabel(gtx, a.theme, k.IOMMUStatus, stCol)
 			}),
 		)
 	})

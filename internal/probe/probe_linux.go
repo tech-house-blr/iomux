@@ -35,7 +35,10 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 	procs := scanLinuxProcesses()
 
 	gpus := probeLinuxGPUs(ctx, hostInfo.KernelVersion)
+	markStagedVFIOGPUs(gpus, hostInfo.BootManagerConfig)
+	monitors := probeLinuxMonitors(gpus, mods, procs)
 	muxInfo := probeLinuxDisplayMux(gpus, mods)
+	iommuInfo := probeLinuxIOMMUInfo(hostInfo, cpuInfo, rawCmdline)
 	type1VMs, otherVMs := probeLinuxVMs(ctx, procs)
 	hvEntries := buildLinuxHypervisors(cpuidInfo, cpuInfo, mods, procs, gpus, type1VMs)
 
@@ -49,11 +52,59 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 		Type1VMs:      type1VMs,
 		OtherVMs:      otherVMs,
 		GPUs:          gpus,
+		Monitors:      monitors,
 		DisplayMux:    muxInfo,
+		IOMMU:         iommuInfo,
 	}
 
 	analyzer.Analyze(report)
 	return report, nil
+}
+
+var vfioIDsParamRe = regexp.MustCompile(`(?i)(?:vfio[-_]pci\.ids=|options\s+vfio[-_]pci\s+ids=)([0-9a-f:,]+)`)
+
+func markStagedVFIOGPUs(gpus []model.GPUDevice, bootCfgPath string) {
+	if len(gpus) == 0 {
+		return
+	}
+	staged := make(map[string]bool)
+	candidates := []string{"/etc/modprobe.d/iomux-vfio.conf"}
+	if bootCfgPath != "" && !strings.Contains(bootCfgPath, "*") {
+		candidates = append(candidates, bootCfgPath)
+	}
+	for _, p := range candidates {
+		raw, err := readBoundedFile(p, 128*1024)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			for _, m := range vfioIDsParamRe.FindAllStringSubmatch(trimmed, -1) {
+				if len(m) < 2 {
+					continue
+				}
+				for _, part := range strings.Split(m[1], ",") {
+					id := strings.ToLower(strings.TrimSpace(part))
+					if id != "" {
+						staged[id] = true
+					}
+				}
+			}
+		}
+	}
+	if len(staged) == 0 {
+		return
+	}
+	for i := range gpus {
+		v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(gpus[i].VendorID)), "0x")
+		d := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(gpus[i].DeviceID)), "0x")
+		if v != "" && d != "" && staged[v+":"+d] {
+			gpus[i].VFIOBootStaged = true
+		}
+	}
 }
 
 func probeLinuxHostInfo(rawCmdline string) model.HostInfo {
@@ -888,6 +939,343 @@ func firstLineOfFile(path string) string {
 	return stripControlChars(strings.TrimSpace(line))
 }
 
+func probeLinuxIOMMUInfo(host model.HostInfo, cpu model.CPUInfo, rawCmdline string) model.IOMMUInfo {
+	groups, _ := os.ReadDir("/sys/kernel/iommu_groups")
+	groupCount := len(groups)
+
+	platform := "IOMMU"
+	recFlags := "iommu=pt"
+	switch cpu.Vendor {
+	case "GenuineIntel":
+		platform = "Intel VT d"
+		recFlags = "intel_iommu=on iommu=pt"
+	case "AuthenticAMD":
+		platform = "AMD Vi / IOMMU"
+		recFlags = "amd_iommu=on iommu=pt"
+	}
+
+	runtimeFlags := extractIOMMUFlags(rawCmdline)
+	cfgPath := host.BootManagerConfig
+	updateCmd := ""
+	canModify := false
+
+	switch host.BootManager {
+	case "Limine":
+		if cfgPath == "" {
+			cfgPath = "/etc/default/limine"
+		}
+		if commandExists("limine-update") {
+			updateCmd = "limine-update"
+		} else if commandExists("limine-mkinitcpio") {
+			updateCmd = "limine-mkinitcpio"
+		}
+		canModify = true
+	case "GRUB":
+		if cfgPath == "" {
+			cfgPath = "/etc/default/grub"
+		}
+		if commandExists("update-grub") {
+			updateCmd = "update-grub"
+		} else if commandExists("grub-mkconfig") {
+			updateCmd = "grub-mkconfig -o /boot/grub/grub.cfg"
+		} else if commandExists("grub2-mkconfig") {
+			updateCmd = "grub2-mkconfig -o /boot/grub2/grub.cfg"
+		}
+		canModify = true
+	case "Proxmox Boot Tool":
+		cfgPath = "/etc/kernel/cmdline"
+		updateCmd = "proxmox-boot-tool refresh"
+		canModify = true
+	case "systemd boot":
+		if fileExists("/etc/sdboot-manage.conf") {
+			cfgPath = "/etc/sdboot-manage.conf"
+			updateCmd = "sdboot-manage gen"
+			canModify = true
+		} else {
+			cfgPath = "/boot/loader/entries/*.conf"
+			canModify = false
+		}
+	case "rEFInd":
+		cfgPath = "/boot/refind_linux.conf"
+		updateCmd = "Direct file update"
+		canModify = true
+	}
+
+	globalCmdline, perKernelCmdlines := readBootloaderKernelCmdlines(host.BootManager, cfgPath)
+	globalIOMMUFlags := extractIOMMUFlags(globalCmdline)
+	globalConfigured := hasIOMMUEnabled(globalCmdline, cpu.Vendor)
+
+	kernels := buildKernelIOMMUEntries(host, cpu, globalConfigured, globalIOMMUFlags, perKernelCmdlines, runtimeFlags, cfgPath)
+
+	needsReboot := (globalConfigured && !cpu.IOMMUAvailable) || (!globalConfigured && cpu.IOMMUAvailable && runtimeFlags != "")
+
+	return model.IOMMUInfo{
+		Applicable:       true,
+		RuntimeActive:    cpu.IOMMUAvailable,
+		GroupCount:       groupCount,
+		CPUPlatform:      platform,
+		RecommendedFlags: recFlags,
+		RuntimeFlags:     runtimeFlags,
+		BootManager:      host.BootManager,
+		ConfigPath:       cfgPath,
+		UpdateCommand:    updateCmd,
+		ConfiguredGlobal: globalConfigured,
+		CanModify:        canModify,
+		NeedsReboot:      needsReboot,
+		Kernels:          kernels,
+	}
+}
+
+func readBootloaderKernelCmdlines(bootMgr, cfgPath string) (globalCmdline string, perKernel map[string]string) {
+	perKernel = make(map[string]string)
+
+	switch bootMgr {
+	case "Limine":
+		if data, err := readBoundedFile("/etc/default/limine", 128*1024); err == nil {
+			limineLineRe := regexp.MustCompile(`^\s*KERNEL_CMDLINE\[([^\]]+)\]\s*\+?="([^"]*)"`)
+			sc := bufio.NewScanner(bytes.NewReader(data))
+			for sc.Scan() {
+				if m := limineLineRe.FindStringSubmatch(sc.Text()); len(m) == 3 {
+					key := strings.Trim(strings.TrimSpace(m[1]), `"'`)
+					if strings.EqualFold(key, "default") {
+						if globalCmdline != "" {
+							globalCmdline += " "
+						}
+						globalCmdline += m[2]
+					} else {
+						perKernel[strings.ToLower(key)] = m[2]
+					}
+				}
+			}
+		}
+		// Also inspect /boot/limine.conf if readable
+		for _, p := range []string{"/boot/limine.conf", "/boot/limine/limine.conf", "/efi/limine.conf"} {
+			if data, err := readBoundedFile(p, 256*1024); err == nil {
+				curTitle := ""
+				sc := bufio.NewScanner(bytes.NewReader(data))
+				for sc.Scan() {
+					line := strings.TrimSpace(sc.Text())
+					if strings.HasPrefix(line, "//") || strings.HasPrefix(line, "/+") {
+						curTitle = strings.TrimLeft(line, "/+ ")
+					} else if strings.HasPrefix(strings.ToLower(line), "cmdline:") && curTitle != "" {
+						perKernel[strings.ToLower(curTitle)] = strings.TrimSpace(line[len("cmdline:"):])
+					}
+				}
+				break
+			}
+		}
+
+	case "GRUB":
+		if data, err := readBoundedFile("/etc/default/grub", 128*1024); err == nil {
+			re := regexp.MustCompile(`^\s*GRUB_CMDLINE_LINUX(?:_DEFAULT)?="([^"]*)"`)
+			sc := bufio.NewScanner(bytes.NewReader(data))
+			for sc.Scan() {
+				if m := re.FindStringSubmatch(sc.Text()); len(m) == 2 {
+					if globalCmdline != "" {
+						globalCmdline += " "
+					}
+					globalCmdline += m[1]
+				}
+			}
+		}
+
+	case "systemd boot":
+		if data, err := readBoundedFile("/etc/sdboot-manage.conf", 128*1024); err == nil {
+			re := regexp.MustCompile(`^\s*LINUX_OPTIONS="([^"]*)"`)
+			sc := bufio.NewScanner(bytes.NewReader(data))
+			for sc.Scan() {
+				if m := re.FindStringSubmatch(sc.Text()); len(m) == 2 {
+					globalCmdline = m[1]
+				}
+			}
+		}
+		for _, glob := range []string{"/boot/loader/entries/*.conf", "/efi/loader/entries/*.conf", "/boot/efi/loader/entries/*.conf"} {
+			matches, _ := filepath.Glob(glob)
+			for _, m := range matches {
+				data, err := readBoundedFile(m, 32*1024)
+				if err != nil {
+					continue
+				}
+				title := strings.TrimSuffix(filepath.Base(m), ".conf")
+				opts := ""
+				sc := bufio.NewScanner(bytes.NewReader(data))
+				for sc.Scan() {
+					line := strings.TrimSpace(sc.Text())
+					if strings.HasPrefix(line, "title ") {
+						title = strings.TrimSpace(strings.TrimPrefix(line, "title "))
+					} else if strings.HasPrefix(line, "options ") {
+						opts = strings.TrimSpace(strings.TrimPrefix(line, "options "))
+					}
+				}
+				if opts != "" {
+					perKernel[strings.ToLower(title)] = opts
+				}
+			}
+		}
+
+	case "Proxmox Boot Tool", "EFISTUB / UKI":
+		globalCmdline = readTrimmedFile("/etc/kernel/cmdline")
+
+	case "rEFInd":
+		if data, err := readBoundedFile("/boot/refind_linux.conf", 64*1024); err == nil {
+			re := regexp.MustCompile(`^\s*"([^"]+)"\s+"([^"]*)"`)
+			sc := bufio.NewScanner(bytes.NewReader(data))
+			for sc.Scan() {
+				if m := re.FindStringSubmatch(sc.Text()); len(m) == 3 {
+					if globalCmdline == "" {
+						globalCmdline = m[2]
+					}
+					perKernel[strings.ToLower(m[1])] = m[2]
+				}
+			}
+		}
+	default:
+		if cfgPath != "" {
+			globalCmdline = readTrimmedFile(cfgPath)
+		}
+	}
+
+	return globalCmdline, perKernel
+}
+
+func buildKernelIOMMUEntries(
+	host model.HostInfo,
+	cpu model.CPUInfo,
+	globalConfigured bool,
+	globalFlags string,
+	perKernel map[string]string,
+	runtimeFlags string,
+	cfgPath string,
+) []model.KernelBootEntry {
+	var entries []model.KernelBootEntry
+	seen := make(map[string]bool)
+
+	// Enumerate all installed kernels in /usr/lib/modules
+	modDirs, _ := os.ReadDir("/usr/lib/modules")
+	var versions []string
+	for _, d := range modDirs {
+		if d.IsDir() && !strings.HasPrefix(d.Name(), ".") {
+			versions = append(versions, d.Name())
+		}
+	}
+	if host.KernelVersion != "" {
+		foundCur := false
+		for _, v := range versions {
+			if v == host.KernelVersion {
+				foundCur = true
+				break
+			}
+		}
+		if !foundCur {
+			versions = append(versions, host.KernelVersion)
+		}
+	}
+
+	// Sort currently running kernel first, then newest versions first
+	sort.Slice(versions, func(i, j int) bool {
+		if versions[i] == host.KernelVersion {
+			return true
+		}
+		if versions[j] == host.KernelVersion {
+			return false
+		}
+		return versions[i] > versions[j]
+	})
+
+	for _, ver := range versions {
+		seen[ver] = true
+		isRunning := ver == host.KernelVersion
+
+		// Match per-kernel bootloader override if present, otherwise inherit global config
+		configured := globalConfigured
+		flags := globalFlags
+		for k, cmd := range perKernel {
+			if strings.Contains(strings.ToLower(ver), k) || strings.Contains(k, strings.ToLower(ver)) {
+				configured = hasIOMMUEnabled(cmd, cpu.Vendor)
+				flags = extractIOMMUFlags(cmd)
+				break
+			}
+		}
+
+		active := isRunning && cpu.IOMMUAvailable
+		status := "Disabled"
+		switch {
+		case active && configured:
+			status = "Active"
+		case active && !configured && runtimeFlags != "":
+			status = "Disabled (Reboot Required)"
+		case active:
+			status = "Active"
+		case configured && isRunning:
+			status = "Configured (Reboot Required)"
+		case configured:
+			status = "Enabled"
+		}
+
+		if flags == "" && isRunning && runtimeFlags != "" {
+			flags = runtimeFlags
+		}
+
+		entries = append(entries, model.KernelBootEntry{
+			Name:            formatKernelDisplayName(ver),
+			Version:         ver,
+			IsRunning:       isRunning,
+			BootManager:     host.BootManager,
+			ConfigSource:    cfgPath,
+			IOMMUConfigured: configured,
+			IOMMUActive:     active,
+			IOMMUStatus:     status,
+			IOMMUFlags:      flags,
+		})
+	}
+
+	return entries
+}
+
+func formatKernelDisplayName(ver string) string {
+	lower := strings.ToLower(ver)
+	switch {
+	case strings.Contains(lower, "cachyos-lts"):
+		return "Linux CachyOS LTS"
+	case strings.Contains(lower, "cachyos"):
+		return "Linux CachyOS"
+	case strings.Contains(lower, "zen"):
+		return "Linux Zen"
+	case strings.Contains(lower, "hardened"):
+		return "Linux Hardened"
+	case strings.Contains(lower, "lts"):
+		return "Linux LTS"
+	case strings.Contains(lower, "pve"):
+		return "Proxmox VE Kernel"
+	default:
+		return "Linux Kernel"
+	}
+}
+
+func extractIOMMUFlags(cmdline string) string {
+	var flags []string
+	for _, tok := range strings.Fields(cmdline) {
+		lower := strings.ToLower(tok)
+		if strings.HasPrefix(lower, "intel_iommu=") ||
+			strings.HasPrefix(lower, "amd_iommu=") ||
+			strings.HasPrefix(lower, "iommu=") {
+			flags = append(flags, tok)
+		}
+	}
+	return strings.Join(flags, " ")
+}
+
+func hasIOMMUEnabled(cmdline, cpuVendor string) bool {
+	lower := " " + strings.ToLower(cmdline) + " "
+	if strings.Contains(lower, " intel_iommu=off ") || strings.Contains(lower, " amd_iommu=off ") || strings.Contains(lower, " iommu=off ") {
+		return false
+	}
+	if cpuVendor == "GenuineIntel" {
+		return strings.Contains(lower, " intel_iommu=on ")
+	}
+	return strings.Contains(lower, " amd_iommu=on ") || strings.Contains(lower, " iommu=pt ") || strings.Contains(lower, " iommu=on ")
+}
+
 func isSafeVMName(name string) bool {
 	if name == "" || len(name) > 128 {
 		return false
@@ -946,6 +1334,97 @@ func parseEDIDMonitorName(path string) string {
 		}
 	}
 	return ""
+}
+
+func probeLinuxMonitors(gpus []model.GPUDevice, mods map[string]bool, procs linuxProcInfo) []model.MonitorEntry {
+	var monitors []model.MonitorEntry
+
+	// 1. Physical monitors wired directly to each detected PCI GPU
+	for _, g := range gpus {
+		for _, d := range g.AttachedDisplays {
+			monitors = append(monitors, model.MonitorEntry{
+				Name:           d.Name,
+				ConnectionType: "Physical",
+				Port:           d.Port,
+				Resolution:     d.Resolution,
+				Status:         d.Status,
+				GPUName:        strings.ReplaceAll(g.Name, "-", " "),
+				GPUVendorKey:   g.VendorKey,
+				GPUBDF:         g.LocationPath,
+				CanGPUSwitch:   true,
+				SwitchNote:     fmt.Sprintf("Wired to %s (%s)", strings.ReplaceAll(g.Name, "-", " "), g.LocationPath),
+			})
+		}
+	}
+
+	// 2. Virtual kernel DRM displays (VKMS / EVDI / DisplayLink) not wired to a PCIe GPU
+	if drmEntries, err := os.ReadDir("/sys/class/drm"); err == nil {
+		for _, e := range drmEntries {
+			n := e.Name()
+			if !strings.HasPrefix(n, "card") || strings.Contains(n, "-") {
+				continue
+			}
+			devLink, err := os.Readlink(filepath.Join("/sys/class/drm", n, "device"))
+			if err != nil {
+				continue
+			}
+			lowerLink := strings.ToLower(devLink)
+			isVirtualDRM := strings.Contains(lowerLink, "vkms") || strings.Contains(lowerLink, "evdi")
+			if !isVirtualDRM {
+				continue
+			}
+			kind := "VKMS Virtual Display"
+			port := "VKMS"
+			if strings.Contains(lowerLink, "evdi") {
+				kind = "EVDI / DisplayLink Monitor"
+				port = "EVDI (USB / Virtual)"
+			}
+			monitors = append(monitors, model.MonitorEntry{
+				Name:           kind,
+				ConnectionType: "Virtual",
+				Port:           port,
+				Status:         "Active",
+				GPUName:        "Software DRM Framebuffer",
+				GPUVendorKey:   "generic",
+				CanGPUSwitch:   false,
+				SwitchNote:     "GPU switch not possible (virtual display is not physically wired to a PCIe GPU)",
+			})
+		}
+	}
+
+	// 3. Network / Remote display streams (Sunshine/Moonlight, KRFB, Deskreen, Weylus, WayVNC, Parsec, RustDesk)
+	netServers := []struct {
+		proc string
+		name string
+		port string
+	}{
+		{"sunshine", "Sunshine / Moonlight Stream", "Network Stream"},
+		{"krfb-virtualmon", "KDE Virtual Monitor (krfb)", "PipeWire / Network"},
+		{"krfb", "KDE Remote Desktop (krfb)", "VNC / Network"},
+		{"deskreen", "Deskreen Network Monitor", "WiFi / Browser"},
+		{"weylus", "Weylus Network Screen", "WiFi / Browser"},
+		{"wayvnc", "WayVNC Virtual Output", "VNC / Network"},
+		{"x11vnc", "X11VNC Network Display", "VNC / Network"},
+		{"gnome-remote-de", "GNOME Remote Desktop", "RDP / Network"},
+		{"parsecd", "Parsec Network Display", "Network Stream"},
+		{"rustdesk", "RustDesk Remote Display", "Network Stream"},
+	}
+	for _, ns := range netServers {
+		if procs.names[ns.proc] {
+			monitors = append(monitors, model.MonitorEntry{
+				Name:           ns.name,
+				ConnectionType: "Network",
+				Port:           ns.port,
+				Status:         "Streaming",
+				GPUName:        "Network / Compositor",
+				GPUVendorKey:   "generic",
+				CanGPUSwitch:   false,
+				SwitchNote:     "GPU switch not possible (network monitor has no physical PCIe display wire)",
+			})
+		}
+	}
+
+	return monitors
 }
 
 func probeLinuxDisplayMux(gpus []model.GPUDevice, mods map[string]bool) model.DisplayMuxInfo {

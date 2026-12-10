@@ -18,7 +18,9 @@ type SystemReport struct {
 	Type1VMs      []VirtualMachine         `json:"type1_vms"`
 	OtherVMs      []VirtualMachine         `json:"other_vms,omitempty"`
 	GPUs          []GPUDevice              `json:"gpus"`
+	Monitors      []MonitorEntry           `json:"monitors,omitempty"`
 	DisplayMux    DisplayMuxInfo           `json:"display_mux"`
+	IOMMU         IOMMUInfo                `json:"iommu"`
 	WSL           WSLInfo                  `json:"wsl"`
 	Findings      []DiagnosticFinding      `json:"findings"`
 	ProbeWarnings []string                 `json:"probe_warnings,omitempty"`
@@ -168,6 +170,7 @@ type GPUDevice struct {
 	VRAMBytes          uint64                  `json:"vram_bytes"`
 	VRAMDisplay        string                  `json:"vram_display"`
 	KernelDriver       string                  `json:"kernel_driver,omitempty"`
+	VFIOBootStaged     bool                    `json:"vfio_boot_staged,omitempty"`
 	DriverVersion      string                  `json:"driver_version,omitempty"`
 	DriverProvider     string                  `json:"driver_provider,omitempty"`
 	WDDMVersion        string                  `json:"wddm_version,omitempty"`
@@ -186,6 +189,21 @@ type GPUDevice struct {
 	Partitionable      bool                    `json:"partitionable"`
 	PartitionPath      string                  `json:"partition_path,omitempty"`
 	Readiness          GPUPassthroughReadiness `json:"readiness"`
+}
+
+// MonitorEntry represents a physical, virtual, or network-streamed monitor and
+// maps it directly to the GPU (or software compositor) that drives it.
+type MonitorEntry struct {
+	Name           string `json:"name"`
+	ConnectionType string `json:"connection_type"` // Physical, Virtual, Network
+	Port           string `json:"port,omitempty"`
+	Resolution     string `json:"resolution,omitempty"`
+	Status         string `json:"status"`
+	GPUName        string `json:"gpu_name,omitempty"`
+	GPUVendorKey   string `json:"gpu_vendor_key,omitempty"`
+	GPUBDF         string `json:"gpu_bdf,omitempty"`
+	CanGPUSwitch   bool   `json:"can_gpu_switch"`
+	SwitchNote     string `json:"switch_note,omitempty"`
 }
 
 // AttachedDisplay describes a physical monitor or internal panel currently hooked up to a GPU.
@@ -229,6 +247,36 @@ type DisplayMuxInfo struct {
 	DGPUWiredPorts     []string `json:"dgpu_wired_ports,omitempty"`
 	Signals            []string `json:"signals,omitempty"`
 	Notes              string   `json:"notes,omitempty"`
+}
+
+// IOMMUInfo captures host IOMMU state, bootloader config metadata, and per-kernel IOMMU entries.
+type IOMMUInfo struct {
+	Applicable       bool              `json:"applicable"`
+	RuntimeActive    bool              `json:"runtime_active"`
+	GroupCount       int               `json:"group_count"`
+	CPUPlatform      string            `json:"cpu_platform"`      // Intel VT d, AMD Vi / IOMMU
+	RecommendedFlags string            `json:"recommended_flags"` // intel_iommu=on iommu=pt
+	RuntimeFlags     string            `json:"runtime_flags,omitempty"`
+	BootManager      string            `json:"boot_manager"`
+	ConfigPath       string            `json:"config_path,omitempty"`
+	UpdateCommand    string            `json:"update_command,omitempty"`
+	ConfiguredGlobal bool              `json:"configured_global"`
+	CanModify        bool              `json:"can_modify"`
+	NeedsReboot      bool              `json:"needs_reboot"`
+	Kernels          []KernelBootEntry `json:"kernels,omitempty"`
+}
+
+// KernelBootEntry represents an installed kernel or bootloader entry and its IOMMU state.
+type KernelBootEntry struct {
+	Name            string `json:"name"`
+	Version         string `json:"version,omitempty"`
+	IsRunning       bool   `json:"is_running"`
+	BootManager     string `json:"boot_manager"`
+	ConfigSource    string `json:"config_source,omitempty"`
+	IOMMUConfigured bool   `json:"iommu_configured"`
+	IOMMUActive     bool   `json:"iommu_active"`
+	IOMMUStatus     string `json:"iommu_status"` // Active, Configured (Reboot Required), Disabled
+	IOMMUFlags      string `json:"iommu_flags,omitempty"`
 }
 
 // WSLInfo captures Windows Subsystem for Linux 2 state and GPU-PV readiness.

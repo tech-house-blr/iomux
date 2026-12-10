@@ -73,7 +73,7 @@ func statusColor(level string) color.NRGBA {
 	switch s {
 	case "ok", "none", "Ready", "Eligible", "Running", "Enabled", "Active", "Standby (IOMMU Ready)", "Ready (/dev/kvm)", "Ready (Libvirt)", "Supported", "Supported (Advanced Optimus)", "Hybrid Mode (iGPU Panel)", "Hybrid Mode":
 		return Palette.StatusGreen
-	case "warn", "warning", "Needs Hyper-V", "Needs Hyper V", "Needs WSL 2", "Needs IOMMU", "Shared Group", "Single-GPU Host", "Single GPU Host", "Check Drivers", "Check Driver", "Limited", "Primary GPU Warning", "Likely Ready", "Modules Unloaded", "Discrete Mode (dGPU Panel)", "Discrete Mode (dGPU Only)":
+	case "warn", "warning", "Needs Hyper-V", "Needs Hyper V", "Needs WSL 2", "Needs IOMMU", "Shared Group", "Single-GPU Host", "Single GPU Host", "Check Drivers", "Check Driver", "Limited", "Primary GPU Warning", "Likely Ready", "Modules Unloaded", "Discrete Mode (dGPU Panel)", "Discrete Mode (dGPU Only)", "Configured (Reboot Required)", "Disabled (Reboot Required)", "Inactive":
 		return Palette.StatusAmber
 	case "error", "conflict", "Unsupported", "Blocked", "VT-x Conflict", "Hardware Conflict", "Driver Conflict":
 		return Palette.StatusRed

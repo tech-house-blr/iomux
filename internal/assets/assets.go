@@ -21,6 +21,7 @@ const (
 	IconHyperV     IconKey = "hv_hyperv.png"
 	IconVBS        IconKey = "hv_vbs.png"
 	IconWSL        IconKey = "hv_wsl.png"
+	IconVirtMgr    IconKey = "hv_virtmgr.png"
 	IconBareMetal  IconKey = "hv_baremetal.png"
 	IconVMware     IconKey = "hv_vmware.png"
 	IconVirtualBox IconKey = "hv_vbox.png"
@@ -65,8 +66,10 @@ func IconForHypervisor(id string) IconKey {
 		return IconHyperV
 	case "vbs":
 		return IconVBS
-	case "wsl2", "kvm", "linux", "virtmgr":
+	case "wsl2", "kvm", "linux":
 		return IconWSL
+	case "virtmgr":
+		return IconVirtMgr
 	case "vmware":
 		return IconVMware
 	case "vbox":
