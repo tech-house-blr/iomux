@@ -413,6 +413,16 @@ func mergeWindowsGPUs(ps *psBatchPayload, regEntries []regGPUEntry) []model.GPUD
 		vendor, vendorKey := classifyGPUVendor(venID, vc.Name, provider)
 		isDiscrete := isLikelyDiscreteGPU(vendorKey, vc.Name, vram)
 
+		var attached []model.AttachedDisplay
+		if vc.CurrentWidth > 0 && vc.CurrentHeight > 0 {
+			attached = append(attached, model.AttachedDisplay{
+				Port:       "Active Display",
+				Name:       "Connected Monitor",
+				Resolution: fmt.Sprintf("%dx%d", vc.CurrentWidth, vc.CurrentHeight),
+				Status:     "Active",
+			})
+		}
+
 		gpus = append(gpus, model.GPUDevice{
 			Index:            i,
 			Name:             vc.Name,
@@ -428,8 +438,9 @@ func mergeWindowsGPUs(ps *psBatchPayload, regEntries []regGPUEntry) []model.GPUD
 			DriverProvider:   provider,
 			WDDMVersion:      inferWDDMFromDriver(driverVer),
 			IOMMUGroup:       -1,
+			AttachedDisplays: attached,
 			Status:           vc.Status,
-			IsPrimaryDisplay: i == 0,
+			IsPrimaryDisplay: len(attached) > 0 || i == 0,
 			IsDiscrete:       isDiscrete,
 			Partitionable:    partitionable,
 			PartitionPath:    partitionPath,

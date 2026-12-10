@@ -65,7 +65,7 @@ func IconForHypervisor(id string) IconKey {
 		return IconHyperV
 	case "vbs":
 		return IconVBS
-	case "wsl2", "kvm", "linux":
+	case "wsl2", "kvm", "linux", "virtmgr":
 		return IconWSL
 	case "vmware":
 		return IconVMware

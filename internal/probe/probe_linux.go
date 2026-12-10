@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"github.com/alphacfter/iomux/internal/analyzer"
 	"github.com/alphacfter/iomux/internal/model"
@@ -34,7 +37,7 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 	gpus := probeLinuxGPUs(ctx, hostInfo.KernelVersion)
 	muxInfo := probeLinuxDisplayMux(gpus, mods)
 	type1VMs, otherVMs := probeLinuxVMs(ctx, procs)
-	hvEntries := buildLinuxHypervisors(cpuidInfo, cpuInfo, mods, procs, gpus)
+	hvEntries := buildLinuxHypervisors(cpuidInfo, cpuInfo, mods, procs, gpus, type1VMs)
 
 	report := &model.SystemReport{
 		SchemaVersion: model.SchemaVersion,
@@ -79,21 +82,196 @@ func probeLinuxHostInfo(rawCmdline string) model.HostInfo {
 		firmware = "UEFI"
 	}
 
+	bootMgr, bootCfg := probeLinuxBootManager(isProxmox)
+
 	return model.HostInfo{
-		Hostname:         hostname,
-		OS:               "linux",
-		Arch:             "amd64",
-		ProductName:      productName,
-		EditionID:        editionID,
-		DisplayVersion:   versionID,
-		BuildNumber:      kernelVer,
-		KernelVersion:    kernelVer,
-		KernelCmdline:    safeCmdline,
-		InstallationType: map[bool]string{true: "Hypervisor Host", false: "Desktop / Workstation"}[isProxmox],
-		IsServerSKU:      isProxmox,
-		IsElevated:       os.Geteuid() == 0,
-		FirmwareType:     firmware,
+		Hostname:          hostname,
+		OS:                "linux",
+		Arch:              "amd64",
+		ProductName:       productName,
+		EditionID:         editionID,
+		DisplayVersion:    versionID,
+		BuildNumber:       kernelVer,
+		KernelVersion:     kernelVer,
+		KernelCmdline:     safeCmdline,
+		InstallationType:  map[bool]string{true: "Hypervisor Host", false: "Desktop / Workstation"}[isProxmox],
+		IsServerSKU:       isProxmox,
+		IsElevated:        os.Geteuid() == 0,
+		FirmwareType:      firmware,
+		BootManager:       bootMgr,
+		BootManagerConfig: bootCfg,
 	}
+}
+
+// probeLinuxBootManager identifies the active Linux boot manager using UEFI
+// runtime variables (LoaderInfo, BootCurrent -> BootXXXX) first, then falling
+// back to bootloader config files and installed tooling.
+func probeLinuxBootManager(isProxmox bool) (name string, configPath string) {
+	// 1. Check systemd Boot Loader Interface LoaderInfo EFI variable
+	if loader := readEFIVarUTF16("/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"); loader != "" {
+		if m, cfg := classifyBootManagerToken(loader, isProxmox); m != "" {
+			return m, cfg
+		}
+	}
+
+	// 2. Check UEFI BootCurrent -> BootXXXX entry description & EFI binary path
+	if curBytes, err := readBoundedFile("/sys/firmware/efi/efivars/BootCurrent-8be4df61-93ca-11d2-aa0d-00e098032b8c", 16); err == nil && len(curBytes) >= 6 {
+		bootNum := binary.LittleEndian.Uint16(curBytes[4:6])
+		entryPath := fmt.Sprintf("/sys/firmware/efi/efivars/Boot%04X-8be4df61-93ca-11d2-aa0d-00e098032b8c", bootNum)
+		if raw, err := readBoundedFile(entryPath, 4096); err == nil && len(raw) > 10 {
+			decoded := decodeUTF16LEBestEffort(raw[10:])
+			if m, cfg := classifyBootManagerToken(decoded, isProxmox); m != "" {
+				return m, cfg
+			}
+		}
+	}
+
+	// 3. Filesystem / config / installed tool detection
+	// Proxmox VE ZFS/ESP boot tool
+	if isProxmox && (fileExists("/etc/kernel/cmdline") || commandExists("proxmox-boot-tool")) {
+		return "Proxmox Boot Tool", "/etc/kernel/cmdline"
+	}
+
+	// Limine (CachyOS, Arch, EndeavourOS, etc.)
+	for _, p := range []string{
+		"/etc/default/limine",
+		"/etc/limine-entry-tool.conf",
+		"/etc/limine-snapper-sync.conf",
+		"/boot/limine.conf",
+		"/boot/limine/limine.conf",
+		"/efi/limine.conf",
+		"/boot/efi/limine.conf",
+	} {
+		if fileExists(p) {
+			return "Limine", limineConfigPath()
+		}
+	}
+	if commandExists("limine") || commandExists("limine-mkinitcpio") {
+		return "Limine", limineConfigPath()
+	}
+
+	// rEFInd
+	for _, p := range []string{
+		"/boot/refind_linux.conf",
+		"/boot/EFI/refind/refind.conf",
+		"/boot/efi/EFI/refind/refind.conf",
+		"/efi/EFI/refind/refind.conf",
+	} {
+		if fileExists(p) {
+			return "rEFInd", "/boot/refind_linux.conf"
+		}
+	}
+	if commandExists("refind-install") {
+		return "rEFInd", "/boot/refind_linux.conf"
+	}
+
+	// systemd-boot (check loader.conf or sdboot-manage, NOT bootctl binary alone)
+	for _, p := range []string{
+		"/etc/sdboot-manage.conf",
+		"/boot/loader/loader.conf",
+		"/efi/loader/loader.conf",
+		"/boot/efi/loader/loader.conf",
+	} {
+		if fileExists(p) {
+			return "systemd boot", systemdBootConfigPath()
+		}
+	}
+
+	// GRUB / GRUB 2
+	for _, p := range []string{
+		"/etc/default/grub",
+		"/boot/grub/grub.cfg",
+		"/boot/grub2/grub.cfg",
+		"/boot/efi/EFI/grub/grub.cfg",
+	} {
+		if fileExists(p) {
+			return "GRUB", "/etc/default/grub"
+		}
+	}
+	if commandExists("grub-mkconfig") || commandExists("grub2-mkconfig") {
+		return "GRUB", "/etc/default/grub"
+	}
+
+	// UKI / EFISTUB direct kernel boot
+	if fileExists("/etc/kernel/cmdline") {
+		return "EFISTUB / UKI", "/etc/kernel/cmdline"
+	}
+
+	// Syslinux / EXTLINUX
+	for _, p := range []string{"/boot/syslinux/syslinux.cfg", "/boot/extlinux/extlinux.conf"} {
+		if fileExists(p) {
+			return "Syslinux", p
+		}
+	}
+
+	return "Unknown", ""
+}
+
+func classifyBootManagerToken(s string, isProxmox bool) (string, string) {
+	lower := strings.ToLower(s)
+	switch {
+	case strings.Contains(lower, "limine"):
+		return "Limine", limineConfigPath()
+	case strings.Contains(lower, "systemd-boot") || strings.Contains(lower, "systemd boot") || strings.Contains(lower, "gummiboot"):
+		if isProxmox {
+			return "Proxmox Boot Tool", "/etc/kernel/cmdline"
+		}
+		return "systemd boot", systemdBootConfigPath()
+	case strings.Contains(lower, "refind"):
+		return "rEFInd", "/boot/refind_linux.conf"
+	case strings.Contains(lower, "grub"):
+		return "GRUB", "/etc/default/grub"
+	case strings.Contains(lower, "syslinux") || strings.Contains(lower, "extlinux"):
+		return "Syslinux", "/boot/syslinux/syslinux.cfg"
+	case strings.Contains(lower, "vmlinuz") || strings.Contains(lower, "linux.efi"):
+		return "EFISTUB / UKI", "/etc/kernel/cmdline"
+	}
+	return "", ""
+}
+
+func limineConfigPath() string {
+	if fileExists("/etc/default/limine") || fileExists("/etc/limine-entry-tool.conf") || commandExists("limine-mkinitcpio") {
+		return "/etc/default/limine"
+	}
+	for _, p := range []string{"/boot/limine.conf", "/boot/limine/limine.conf", "/efi/limine.conf"} {
+		if fileExists(p) {
+			return p
+		}
+	}
+	return "/boot/limine.conf"
+}
+
+func systemdBootConfigPath() string {
+	if fileExists("/etc/sdboot-manage.conf") {
+		return "/etc/sdboot-manage.conf"
+	}
+	return "/boot/loader/entries/*.conf"
+}
+
+func readEFIVarUTF16(path string) string {
+	raw, err := readBoundedFile(path, 4096)
+	if err != nil || len(raw) <= 4 {
+		return ""
+	}
+	return decodeUTF16LEBestEffort(raw[4:])
+}
+
+func decodeUTF16LEBestEffort(b []byte) string {
+	if len(b) < 2 {
+		return ""
+	}
+	u16 := make([]uint16, 0, len(b)/2)
+	for i := 0; i+1 < len(b); i += 2 {
+		v := binary.LittleEndian.Uint16(b[i : i+2])
+		if v == 0 {
+			u16 = append(u16, ' ')
+			continue
+		}
+		if v >= 0x20 && v <= 0x7E {
+			u16 = append(u16, v)
+		}
+	}
+	return strings.TrimSpace(string(utf16.Decode(u16)))
 }
 
 func enrichLinuxCPUAndIOMMU(cpu *model.CPUInfo, cmdline string) {
@@ -202,6 +380,7 @@ func buildLinuxHypervisors(
 	mods map[string]bool,
 	procs linuxProcInfo,
 	gpus []model.GPUDevice,
+	type1VMs []model.VirtualMachine,
 ) []model.HypervisorEntry {
 	var list []model.HypervisorEntry
 
@@ -290,6 +469,65 @@ func buildLinuxHypervisors(
 		Active:    (vfioPCI || vfioBound > 0) && cpuInfo.IOMMUAvailable,
 		Drivers:   vfioDrivers,
 	})
+
+	// 2b. Virt Manager (Libvirt / QEMU)
+	hasVirtMgr := commandExists("virt-manager")
+	hasVirsh := commandExists("virsh")
+	hasLibvirtd := commandExists("libvirtd") || commandExists("virtqemud") || dirExists("/etc/libvirt/qemu")
+	if hasVirtMgr || hasVirsh || hasLibvirtd {
+		sockActive := pathExists("/run/libvirt/libvirt-sock") ||
+			pathExists("/run/libvirt/virtqemud-sock") ||
+			pathExists("/var/run/libvirt/libvirt-sock") ||
+			pathExists("/var/run/libvirt/virtqemud-sock")
+		daemonRunning := sockActive || procs.names["libvirtd"] || procs.names["virtqemud"]
+		virtVMs := 0
+		for _, vm := range type1VMs {
+			if vm.HypervisorID == "virtmgr" || vm.HypervisorID == "kvm" {
+				virtVMs++
+			}
+		}
+		var vmDrivers []model.DriverStatus
+		if hasVirtMgr {
+			vmDrivers = append(vmDrivers, model.DriverStatus{
+				Name:      "virt_manager",
+				Installed: true,
+				Running:   true,
+				State:     "Installed",
+			})
+		}
+		if hasLibvirtd || hasVirsh {
+			vmDrivers = append(vmDrivers, model.DriverStatus{
+				Name:      "libvirt",
+				Installed: true,
+				Running:   daemonRunning || virtVMs > 0,
+				State:     boolState(daemonRunning || virtVMs > 0, "Active", "Stopped"),
+			})
+		}
+		if qemuBin {
+			vmDrivers = append(vmDrivers, model.DriverStatus{
+				Name:      "qemu",
+				Installed: true,
+				Running:   true,
+				State:     "Installed",
+			})
+		}
+		note := "Libvirt & QEMU VM manager."
+		if virtVMs == 1 {
+			note = "1 virtual machine managed via Libvirt (qemu:///system)."
+		} else if virtVMs > 1 {
+			note = fmt.Sprintf("%d virtual machines managed via Libvirt.", virtVMs)
+		}
+		list = append(list, model.HypervisorEntry{
+			ID:               "virtmgr",
+			Name:             "Virt Manager",
+			Category:         "Libvirt / QEMU Front End",
+			Installed:        true,
+			Active:           daemonRunning || virtVMs > 0,
+			ConflictNote:     note,
+			Drivers:          vmDrivers,
+			RunningProcesses: kvmProcs,
+		})
+	}
 
 	// 3. Optional Competing Type-2 Hypervisors — ONLY include when installed or loaded
 	vboxLoaded := mods["vboxdrv"]
@@ -522,6 +760,7 @@ func probeLinuxGPUs(ctx context.Context, kernelVer string) []model.GPUDevice {
 			CompanionDevices:   companions,
 			RenderNode:         drmInfo.renderNode,
 			ConnectedOutputs:   drmInfo.connected,
+			AttachedDisplays:   drmInfo.displays,
 			ExternalPorts:      drmInfo.externalPorts,
 			HasInternalPanel:   drmInfo.hasInternalPanel,
 			Status:             "OK",
@@ -563,6 +802,7 @@ func probeLinuxGPUs(ctx context.Context, kernelVer string) []model.GPUDevice {
 type pciDRMInfo struct {
 	renderNode       string
 	connected        []string
+	displays         []model.AttachedDisplay
 	externalPorts    []string
 	hasInternalPanel bool
 	anyEnabled       bool
@@ -589,6 +829,7 @@ func probeDRMForPCI(pciDir string) pciDRMInfo {
 				if !strings.HasPrefix(sn, n+"-") {
 					continue
 				}
+				connDir := filepath.Join(cardDir, sn)
 				rawPort := strings.TrimPrefix(sn, n+"-")
 				cleanPort := strings.ReplaceAll(rawPort, "-", " ")
 				upperPort := strings.ToUpper(rawPort)
@@ -598,18 +839,113 @@ func probeDRMForPCI(pciDir string) pciDRMInfo {
 				} else {
 					out.externalPorts = append(out.externalPorts, cleanPort)
 				}
-				status := readTrimmedFile(filepath.Join(cardDir, sn, "status"))
-				enabled := readTrimmedFile(filepath.Join(cardDir, sn, "enabled"))
-				if status == "connected" {
-					out.connected = append(out.connected, cleanPort)
-				}
+				status := readTrimmedFile(filepath.Join(connDir, "status"))
+				enabled := readTrimmedFile(filepath.Join(connDir, "enabled"))
+				dpms := readTrimmedFile(filepath.Join(connDir, "dpms"))
 				if enabled == "enabled" {
 					out.anyEnabled = true
+				}
+				if status == "connected" {
+					out.connected = append(out.connected, cleanPort)
+					dispStatus := "Connected"
+					if enabled == "enabled" && (dpms == "" || strings.EqualFold(dpms, "On")) {
+						dispStatus = "Active"
+					} else if enabled == "enabled" || strings.EqualFold(dpms, "Standby") || strings.EqualFold(dpms, "Suspend") || strings.EqualFold(dpms, "Off") {
+						dispStatus = "Standby"
+					}
+					monName := parseEDIDMonitorName(filepath.Join(connDir, "edid"))
+					if monName == "" {
+						if isInternal {
+							monName = "Internal Panel"
+						} else {
+							monName = "External Monitor"
+						}
+					}
+					res := firstLineOfFile(filepath.Join(connDir, "modes"))
+					out.displays = append(out.displays, model.AttachedDisplay{
+						Port:       cleanPort,
+						Name:       monName,
+						Resolution: res,
+						Status:     dispStatus,
+						IsInternal: isInternal,
+					})
 				}
 			}
 		}
 	}
 	return out
+}
+
+func firstLineOfFile(path string) string {
+	b, err := readBoundedFile(path, 2048)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	line := string(b)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	return stripControlChars(strings.TrimSpace(line))
+}
+
+func isSafeVMName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	if strings.HasPrefix(name, "-") || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+func stripControlChars(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x20 && s[i] != 0x7F {
+			sb.WriteByte(s[i])
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// parseEDIDMonitorName extracts the ASCII Monitor Name descriptor (tag 0xFC)
+// from a 128+ byte VESA EDID block in sysfs.
+func parseEDIDMonitorName(path string) string {
+	edid, err := readBoundedFile(path, 512)
+	if err != nil || len(edid) < 128 {
+		return ""
+	}
+	// Verify standard EDID header: 00 FF FF FF FF FF FF 00
+	if edid[0] != 0x00 || edid[1] != 0xFF || edid[7] != 0x00 {
+		return ""
+	}
+	// Four 18-byte descriptor blocks start at byte 54
+	for offset := 54; offset <= 108; offset += 18 {
+		// Display descriptor has bytes [0..2] == 0, tag at byte [3] == 0xFC (Monitor Name)
+		if edid[offset] == 0 && edid[offset+1] == 0 && edid[offset+2] == 0 && edid[offset+3] == 0xFC {
+			raw := edid[offset+5 : offset+18]
+			var sb strings.Builder
+			for _, c := range raw {
+				if c == 0x0A || c == 0x00 {
+					break
+				}
+				if c >= 0x20 && c <= 0x7E {
+					sb.WriteByte(c)
+				}
+			}
+			name := strings.TrimSpace(strings.ReplaceAll(sb.String(), "-", " "))
+			if name != "" {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 func probeLinuxDisplayMux(gpus []model.GPUDevice, mods map[string]bool) model.DisplayMuxInfo {
@@ -998,34 +1334,68 @@ func probeLinuxVMs(ctx context.Context, procs linuxProcInfo) (type1 []model.Virt
 		}
 	}
 
-	// 2. Libvirt VMs (virsh list --all)
+	// 2. Virt Manager / Libvirt VMs (query both qemu:///system and qemu:///session)
 	if virshBin, ok := trustedLinuxBinary("virsh"); ok {
-		out, err := runBoundedCommand(ctx, 2*time.Second, virshBin, "list", "--all")
-		if err == nil {
-			sc := bufio.NewScanner(bytes.NewReader(out))
-			for sc.Scan() {
-				line := strings.TrimSpace(sc.Text())
-				if line == "" || strings.HasPrefix(line, "Id") || strings.HasPrefix(line, "---") {
+		xmlCtx, xmlCancel := context.WithTimeout(ctx, 6*time.Second)
+		defer xmlCancel()
+		for _, uri := range []string{"qemu:///system", "qemu:///session"} {
+			out, err := runBoundedCommand(xmlCtx, 2*time.Second, virshBin, "-c", uri, "list", "--all")
+			if err != nil {
+				continue
+			}
+			for _, row := range parseVirshList(out) {
+				if !isSafeVMName(row.name) || seenNames[row.name] {
 					continue
 				}
-				fields := strings.Fields(line)
-				if len(fields) >= 3 {
-					name := fields[1]
-					if seenNames[name] {
-						continue
-					}
-					seenNames[name] = true
-					state := strings.Join(fields[2:], " ")
-					type1 = append(type1, model.VirtualMachine{
-						Name:         name,
-						Hypervisor:   "Libvirt / KVM",
-						HypervisorID: "kvm",
-						Type:         "KVM Virtual Machine",
-						State:        capitalizeWord(state),
-					})
+				seenNames[row.name] = true
+				vm := model.VirtualMachine{
+					Name:              stripControlChars(row.name),
+					Hypervisor:        "Virt Manager (Libvirt)",
+					HypervisorID:      "virtmgr",
+					Type:              "KVM Virtual Machine",
+					State:             capitalizeWord(row.state),
+					ConnectionURI:     uri,
+					GPUAttachmentMode: "Virtual Display",
 				}
+				// Use "--" terminator before domain name to prevent virsh argument injection (CWE-88)
+				if xmlCtx.Err() == nil {
+					if xmlBytes, err := runBoundedCommand(xmlCtx, 2*time.Second, virshBin, "-c", uri, "dumpxml", "--", row.name); err == nil {
+						enrichVMFromLibvirtXML(&vm, xmlBytes)
+					}
+				}
+				if uri == "qemu:///system" && fileExists(filepath.Join("/etc/libvirt/qemu/autostart", row.name+".xml")) {
+					vm.Autostart = true
+				}
+				type1 = append(type1, vm)
 			}
 		}
+	}
+
+	// 2b. Fallback: scan readable libvirt XML files directly if daemon socket was unreachable (capped at 128)
+	const maxLibvirtXMLFiles = 128
+	matches, _ := filepath.Glob("/etc/libvirt/qemu/*.xml")
+	for i, path := range matches {
+		if i >= maxLibvirtXMLFiles {
+			break
+		}
+		raw, err := readBoundedFile(path, 512*1024)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		vm := model.VirtualMachine{
+			Hypervisor:        "Virt Manager (Libvirt)",
+			HypervisorID:      "virtmgr",
+			Type:              "KVM Virtual Machine",
+			State:             "Shut Off",
+			ConnectionURI:     "qemu:///system",
+			GPUAttachmentMode: "Virtual Display",
+		}
+		enrichVMFromLibvirtXML(&vm, raw)
+		if vm.Name == "" || !isSafeVMName(vm.Name) || seenNames[vm.Name] {
+			continue
+		}
+		seenNames[vm.Name] = true
+		type1 = append(type1, vm)
 	}
 
 	// 3. Direct running QEMU processes (catches VMs started without libvirt or unprivileged)
@@ -1139,6 +1509,249 @@ func readTrimmedFile(path string) string {
 func fileExists(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && !st.IsDir()
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+type virshListRow struct {
+	name  string
+	state string
+}
+
+func parseVirshList(out []byte) []virshListRow {
+	knownStates := []string{
+		"in shutdown", "shut off", "pmsuspended", "running", "paused", "idle", "crashed", "dying", "no state",
+	}
+	var rows []virshListRow
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "Id") || strings.HasPrefix(line, "---") {
+			continue
+		}
+		// Strip leading Id column (either numeric ID or "-")
+		idx := strings.IndexAny(line, " \t")
+		if idx <= 0 {
+			continue
+		}
+		rest := strings.TrimSpace(line[idx:])
+		lowerRest := strings.ToLower(rest)
+
+		matchedState := ""
+		matchedName := ""
+		for _, st := range knownStates {
+			if strings.HasSuffix(lowerRest, " "+st) || strings.HasSuffix(lowerRest, "\t"+st) {
+				matchedState = st
+				matchedName = strings.TrimSpace(rest[:len(rest)-len(st)])
+				break
+			}
+		}
+		if matchedName == "" {
+			fields := strings.Fields(rest)
+			if len(fields) >= 2 {
+				matchedName = fields[0]
+				matchedState = strings.Join(fields[1:], " ")
+			}
+		}
+		if matchedName != "" {
+			rows = append(rows, virshListRow{name: matchedName, state: matchedState})
+		}
+	}
+	return rows
+}
+
+type libvirtDomainXML struct {
+	Name   string `xml:"name"`
+	UUID   string `xml:"uuid"`
+	Memory struct {
+		Unit  string `xml:"unit,attr"`
+		Value uint64 `xml:",chardata"`
+	} `xml:"memory"`
+	VCPU struct {
+		Value int `xml:",chardata"`
+	} `xml:"vcpu"`
+	OS struct {
+		Firmware string `xml:"firmware,attr"`
+		Type     struct {
+			Arch    string `xml:"arch,attr"`
+			Machine string `xml:"machine,attr"`
+		} `xml:"type"`
+		Loader struct {
+			Type string `xml:"type,attr"`
+			Path string `xml:",chardata"`
+		} `xml:"loader"`
+	} `xml:"os"`
+	CPU struct {
+		Mode  string `xml:"mode,attr"`
+		Model string `xml:"model"`
+	} `xml:"cpu"`
+	Devices struct {
+		Disks []struct {
+			Device string `xml:"device,attr"`
+			Driver struct {
+				Type string `xml:"type,attr"`
+			} `xml:"driver"`
+			Source struct {
+				File string `xml:"file,attr"`
+				Dev  string `xml:"dev,attr"`
+			} `xml:"source"`
+			Target struct {
+				Dev string `xml:"dev,attr"`
+				Bus string `xml:"bus,attr"`
+			} `xml:"target"`
+		} `xml:"disk"`
+		Interfaces []struct {
+			Type   string `xml:"type,attr"`
+			Source struct {
+				Network string `xml:"network,attr"`
+				Bridge  string `xml:"bridge,attr"`
+			} `xml:"source"`
+			Model struct {
+				Type string `xml:"type,attr"`
+			} `xml:"model"`
+		} `xml:"interface"`
+		Videos []struct {
+			Model struct {
+				Type string `xml:"type,attr"`
+			} `xml:"model"`
+		} `xml:"video"`
+		HostDevs []struct {
+			Mode   string `xml:"mode,attr"`
+			Type   string `xml:"type,attr"`
+			Source struct {
+				Address struct {
+					Domain   string `xml:"domain,attr"`
+					Bus      string `xml:"bus,attr"`
+					Slot     string `xml:"slot,attr"`
+					Function string `xml:"function,attr"`
+				} `xml:"address"`
+			} `xml:"source"`
+		} `xml:"hostdev"`
+	} `xml:"devices"`
+}
+
+func enrichVMFromLibvirtXML(vm *model.VirtualMachine, raw []byte) {
+	var dom libvirtDomainXML
+	if err := xml.Unmarshal(raw, &dom); err != nil {
+		return
+	}
+	if vm.Name == "" && dom.Name != "" {
+		vm.Name = stripControlChars(dom.Name)
+	}
+	if dom.UUID != "" {
+		vm.ID = stripControlChars(dom.UUID)
+	}
+	if dom.VCPU.Value > 0 {
+		vm.VCPUs = dom.VCPU.Value
+	}
+	if dom.Memory.Value > 0 {
+		switch strings.ToLower(dom.Memory.Unit) {
+		case "b", "bytes":
+			vm.MemoryMB = dom.Memory.Value / (1024 * 1024)
+		case "mib", "m", "mb":
+			vm.MemoryMB = dom.Memory.Value
+		case "gib", "g", "gb":
+			vm.MemoryMB = dom.Memory.Value * 1024
+		default: // libvirt default is KiB
+			vm.MemoryMB = dom.Memory.Value / 1024
+		}
+	}
+	if dom.OS.Type.Arch != "" {
+		vm.Arch = dom.OS.Type.Arch
+	}
+	if dom.OS.Type.Machine != "" {
+		vm.Machine = strings.ReplaceAll(dom.OS.Type.Machine, "-", " ")
+	}
+	if strings.EqualFold(dom.OS.Firmware, "efi") || strings.EqualFold(dom.OS.Loader.Type, "pflash") || strings.Contains(strings.ToUpper(dom.OS.Loader.Path), "OVMF") {
+		vm.Firmware = "UEFI (OVMF)"
+	} else {
+		vm.Firmware = "BIOS"
+	}
+
+	if dom.CPU.Model != "" {
+		vm.CPUModel = strings.ReplaceAll(strings.TrimSpace(dom.CPU.Model), "-", " ")
+	} else if dom.CPU.Mode != "" {
+		vm.CPUModel = strings.ReplaceAll(strings.TrimSpace(dom.CPU.Mode), "-", " ")
+	}
+
+	for _, d := range dom.Devices.Disks {
+		src := d.Source.File
+		if src == "" {
+			src = d.Source.Dev
+		}
+		label := filepath.Base(src)
+		if label == "" || label == "." {
+			label = d.Target.Dev
+		}
+		var meta []string
+		if d.Target.Bus != "" {
+			meta = append(meta, d.Target.Bus)
+		}
+		if d.Driver.Type != "" {
+			meta = append(meta, d.Driver.Type)
+		}
+		if d.Device == "cdrom" {
+			meta = append(meta, "cdrom")
+		}
+		if len(meta) > 0 {
+			label = fmt.Sprintf("%s (%s)", label, strings.Join(meta, " · "))
+		}
+		vm.Disks = append(vm.Disks, label)
+	}
+
+	for _, nic := range dom.Devices.Interfaces {
+		netName := nic.Source.Network
+		if netName == "" {
+			netName = nic.Source.Bridge
+		}
+		if netName == "" {
+			netName = nic.Type
+		}
+		if nic.Model.Type != "" {
+			netName = fmt.Sprintf("%s (%s)", netName, nic.Model.Type)
+		}
+		if netName != "" {
+			vm.Networks = append(vm.Networks, netName)
+		}
+	}
+
+	for _, v := range dom.Devices.Videos {
+		if v.Model.Type != "" && v.Model.Type != "none" {
+			vm.VideoModel = v.Model.Type
+			break
+		}
+	}
+
+	for _, hd := range dom.Devices.HostDevs {
+		if hd.Mode == "subsystem" && hd.Type == "pci" {
+			domHex := strings.TrimPrefix(strings.ToLower(hd.Source.Address.Domain), "0x")
+			busHex := strings.TrimPrefix(strings.ToLower(hd.Source.Address.Bus), "0x")
+			slotHex := strings.TrimPrefix(strings.ToLower(hd.Source.Address.Slot), "0x")
+			fnHex := strings.TrimPrefix(strings.ToLower(hd.Source.Address.Function), "0x")
+			if busHex != "" && slotHex != "" {
+				if domHex == "" {
+					domHex = "0000"
+				}
+				if fnHex == "" {
+					fnHex = "0"
+				}
+				bdf := fmt.Sprintf("%04s:%02s:%02s.%s", domHex, busHex, slotHex, fnHex)
+				vm.PCIDevices = append(vm.PCIDevices, bdf)
+			}
+		}
+	}
+
+	if len(vm.PCIDevices) > 0 {
+		vm.GPUAttached = true
+		vm.GPUAttachmentMode = "VFIO PCIe (" + strings.Join(vm.PCIDevices, ", ") + ")"
+	} else if vm.VideoModel != "" {
+		vm.GPUAttachmentMode = "Virtual (" + vm.VideoModel + ")"
+	} else {
+		vm.GPUAttachmentMode = "None"
+	}
 }
 
 func dirExists(path string) bool {

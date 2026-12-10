@@ -134,9 +134,12 @@ func analyzeLinuxControl(r *model.SystemReport) {
 		iommuShort = r.CPU.IOMMUDetail
 	}
 
+	bootMgr := fallbackStr(r.Host.BootManager, "Unknown")
+
 	r.Control.Facts = []model.SummaryFact{
 		{Label: "OS Type", Value: osType},
 		{Label: "Kernel", Value: kern},
+		{Label: "Boot Manager", Value: bootMgr},
 		{Label: "Virtualization", Value: cleanVirtLabel(r.CPU.VirtualizationTech)},
 		{Label: "IOMMU Groups", Value: iommuShort},
 	}
@@ -177,11 +180,23 @@ func analyzeLinuxHypervisors(r *model.SystemReport) {
 			case h.Installed && !r.CPU.IOMMUAvailable:
 				h.Mode = "Needs IOMMU"
 				h.ConflictLevel = "warning"
-				h.ConflictNote = linuxIOMMUBootHint(r.CPU.Vendor)
+				h.ConflictNote = linuxIOMMUBootHint(r.CPU.Vendor, r.Host.BootManager, r.Host.BootManagerConfig)
 			default:
 				h.Mode = "Not Loaded"
 				h.ConflictLevel = "info"
 				h.ConflictNote = "Load the vfio_pci kernel module to use PCIe passthrough."
+			}
+
+		case "virtmgr":
+			if h.Active {
+				h.Mode = "Ready (Libvirt)"
+				if h.ConflictNote == "" {
+					h.ConflictNote = "Virt Manager & Libvirt daemon active for QEMU/KVM virtual machines."
+				}
+			} else {
+				h.Mode = "Installed (Daemon Off)"
+				h.ConflictLevel = "info"
+				h.ConflictNote = "Virt Manager is installed; start libvirtd or virtqemud to manage VMs."
 			}
 
 		case "vbox":
@@ -211,7 +226,7 @@ func analyzeLinuxHypervisors(r *model.SystemReport) {
 
 func analyzeLinuxGPUs(r *model.SystemReport) {
 	gpuCount := len(r.GPUs)
-	iommuBootHint := linuxIOMMUBootHint(r.CPU.Vendor)
+	iommuBootHint := linuxIOMMUBootHint(r.CPU.Vendor, r.Host.BootManager, r.Host.BootManagerConfig)
 
 	for i := range r.GPUs {
 		g := &r.GPUs[i]
@@ -309,7 +324,7 @@ func buildLinuxFindings(r *model.SystemReport) {
 			Severity:   "warn",
 			Title:      "IOMMU Is Not Active for VFIO Passthrough",
 			Detail:     r.CPU.IOMMUDetail,
-			ActionHint: linuxIOMMUBootHint(r.CPU.Vendor),
+			ActionHint: linuxIOMMUBootHint(r.CPU.Vendor, r.Host.BootManager, r.Host.BootManagerConfig),
 		})
 	}
 
@@ -325,14 +340,35 @@ func buildLinuxFindings(r *model.SystemReport) {
 	r.Findings = findings
 }
 
-func linuxIOMMUBootHint(cpuVendor string) string {
+func linuxIOMMUBootHint(cpuVendor, bootMgr, bootCfg string) string {
+	param := "iommu=pt"
+	bios := "IOMMU"
 	switch cpuVendor {
 	case "GenuineIntel":
-		return "Enable Intel VT d in BIOS and boot with 'intel_iommu=on iommu=pt'."
+		param = "intel_iommu=on iommu=pt"
+		bios = "Intel VT d"
 	case "AuthenticAMD":
-		return "Enable AMD IOMMU in BIOS and boot with 'iommu=pt'."
+		param = "iommu=pt"
+		bios = "AMD IOMMU"
+	}
+
+	switch bootMgr {
+	case "Limine":
+		cfg := fallbackStr(bootCfg, "/etc/default/limine")
+		return fmt.Sprintf("Enable %s in BIOS, add '%s' to %s, and regenerate Limine entries.", bios, param, cfg)
+	case "systemd boot":
+		cfg := fallbackStr(bootCfg, "/boot/loader/entries/*.conf")
+		return fmt.Sprintf("Enable %s in BIOS and add '%s' to %s.", bios, param, cfg)
+	case "Proxmox Boot Tool":
+		return fmt.Sprintf("Enable %s in BIOS, add '%s' to /etc/kernel/cmdline, and run proxmox boot tool refresh.", bios, param)
+	case "GRUB":
+		return fmt.Sprintf("Enable %s in BIOS, add '%s' to /etc/default/grub, and regenerate grub.cfg.", bios, param)
+	case "rEFInd":
+		return fmt.Sprintf("Enable %s in BIOS and add '%s' to /boot/refind_linux.conf.", bios, param)
+	case "EFISTUB / UKI":
+		return fmt.Sprintf("Enable %s in BIOS, add '%s' to /etc/kernel/cmdline, and rebuild your UKI.", bios, param)
 	default:
-		return "Enable IOMMU in UEFI BIOS and kernel boot parameters."
+		return fmt.Sprintf("Enable %s in BIOS and boot with '%s'.", bios, param)
 	}
 }
 
@@ -452,6 +488,7 @@ func analyzeWindowsControl(r *model.SystemReport) {
 	facts := []model.SummaryFact{
 		{Label: "OS Type", Value: osType},
 		{Label: "Kernel", Value: kern},
+		{Label: "Boot Manager", Value: fallbackStr(r.Host.BootManager, "Windows Boot Manager")},
 		{Label: "Virtualization", Value: cleanVirtLabel(r.CPU.VirtualizationTech)},
 	}
 	if r.Control.VBS.StatusLabel != "" {

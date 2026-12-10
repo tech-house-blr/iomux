@@ -122,6 +122,8 @@ type psVideoController struct {
 	DriverVersion       string `json:"driver_version"`
 	Status              string `json:"status"`
 	AdapterCompatibility string `json:"adapter_compatibility"`
+	CurrentWidth        uint32 `json:"current_width"`
+	CurrentHeight       uint32 `json:"current_height"`
 }
 
 type psPnpDisplay struct {
@@ -246,6 +248,8 @@ try {
             driver_version        = [string]$_.DriverVersion
             status                = [string]$_.Status
             adapter_compatibility = [string]$_.AdapterCompatibility
+            current_width         = if ($_.CurrentHorizontalResolution) { [uint32]$_.CurrentHorizontalResolution } else { [uint32]0 }
+            current_height        = if ($_.CurrentVerticalResolution) { [uint32]$_.CurrentVerticalResolution } else { [uint32]0 }
         }
     })
 } catch {}

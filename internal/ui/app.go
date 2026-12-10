@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"image/color"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"gioui.org/font"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -43,22 +45,27 @@ type App struct {
 	loadErr   string
 	toastMsg  string
 
-	tab        activeTab
-	scrollList widget.List
-	btnRefresh widget.Clickable
-	btnExport  widget.Clickable
-	btnTabOver widget.Clickable
-	btnTabGPUs widget.Clickable
-	btnTabVMs  widget.Clickable
+	tab          activeTab
+	scrollList   widget.List
+	btnRefresh   widget.Clickable
+	btnExport    widget.Clickable
+	btnTabOver   widget.Clickable
+	btnTabGPUs   widget.Clickable
+	btnTabVMs    widget.Clickable
+	selectedVM   int
+	vmRowClicks  []widget.Clickable
+	vmExpandAnim []float32
+	vmLastAnim   time.Time
 }
 
 // NewApp creates the native Gio application controller.
 func NewApp(w *app.Window) *App {
 	a := &App{
-		window:  w,
-		theme:   newDarkTheme(),
-		loading: true,
-		tab:     tabOverview,
+		window:     w,
+		theme:      newDarkTheme(),
+		loading:    true,
+		tab:        tabOverview,
+		selectedVM: -1,
 	}
 	a.scrollList.Axis = layout.Vertical
 	return a
@@ -177,7 +184,36 @@ func (a *App) handleClicks(gtx layout.Context) {
 	}
 	if a.btnTabVMs.Clicked(gtx) {
 		a.tab = tabVMs
+		a.selectedVM = -1
+		for i := range a.vmExpandAnim {
+			a.vmExpandAnim[i] = 0
+		}
+		a.vmLastAnim = time.Time{}
 		a.scrollList.Position = layout.Position{}
+	}
+
+	a.mu.RLock()
+	vmTotal := 0
+	if a.report != nil {
+		vmTotal = len(a.report.Type1VMs) + len(a.report.OtherVMs)
+	}
+	a.mu.RUnlock()
+
+	if vmTotal > 0 {
+		if a.selectedVM >= vmTotal {
+			a.selectedVM = -1
+		}
+		for i := range a.vmRowClicks {
+			if i < vmTotal && a.vmRowClicks[i].Clicked(gtx) {
+				if a.selectedVM == i {
+					a.selectedVM = -1
+				} else {
+					a.selectedVM = i
+				}
+			}
+		}
+	} else {
+		a.selectedVM = -1
 	}
 }
 
@@ -648,6 +684,8 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) 
 					sub += " · Discrete GPU"
 				}
 
+				monLabel, monDetail, monCol := formatGPUDisplayStatus(gpu)
+
 				statusTxt := ""
 				statusCol := Palette.StatusNeutral
 				if len(gpu.Readiness.Checks) > 0 {
@@ -681,7 +719,23 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) 
 								}),
 							)
 						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+						layout.Flexed(0.62, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return statusLabel(gtx, a.theme, monLabel, monCol)
+								}),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									l := material.Body2(a.theme, monDetail)
+									l.TextSize = unit.Sp(10.5)
+									l.Color = Palette.TextMuted
+									l.MaxLines = 1
+									return l.Layout(gtx)
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							if statusTxt == "" {
 								return layout.Dimensions{}
@@ -694,6 +748,54 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, gpus []model.GPUDevice) 
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
+}
+
+func formatGPUDisplayStatus(g model.GPUDevice) (label, detail string, col color.NRGBA) {
+	if len(g.AttachedDisplays) == 0 {
+		if len(g.ConnectedOutputs) > 0 {
+			return strings.Join(g.ConnectedOutputs, ", ") + " · Connected", "Monitor Hooked Up", Palette.StatusGreen
+		}
+		if g.IsDiscrete {
+			return "No Monitor", "Idle · Free for Passthrough", Palette.TextDim
+		}
+		return "No Monitor", "No Display Attached", Palette.TextDim
+	}
+
+	if len(g.AttachedDisplays) == 1 {
+		d := g.AttachedDisplays[0]
+		lbl := d.Port + " · " + d.Status
+		det := d.Name
+		if d.Resolution != "" {
+			if det != "" {
+				det += " · " + d.Resolution
+			} else {
+				det = d.Resolution
+			}
+		}
+		c := Palette.StatusGreen
+		if d.Status == "Standby" {
+			c = Palette.StatusAmber
+		} else if d.Status != "Active" {
+			c = Palette.StatusNeutral
+		}
+		return lbl, det, c
+	}
+
+	var ports []string
+	anyActive := false
+	for _, d := range g.AttachedDisplays {
+		ports = append(ports, d.Port)
+		if d.Status == "Active" {
+			anyActive = true
+		}
+	}
+	st := "Connected"
+	c := Palette.StatusNeutral
+	if anyActive {
+		st = "Active"
+		c = Palette.StatusGreen
+	}
+	return fmt.Sprintf("%d Monitors · %s", len(g.AttachedDisplays), st), strings.Join(ports, ", "), c
 }
 
 func (a *App) layoutHypervisorsList(gtx layout.Context, list []model.HypervisorEntry) layout.Dimensions {
@@ -874,7 +976,18 @@ func (a *App) layoutGPUCard(gtx layout.Context, g model.GPUDevice) layout.Dimens
 			metaParts = append(metaParts, "Driver "+g.DriverVersion)
 		}
 	}
-	if len(g.ConnectedOutputs) > 0 {
+	if len(g.AttachedDisplays) > 0 {
+		var dispStrs []string
+		for _, d := range g.AttachedDisplays {
+			s := d.Name + " (" + d.Port
+			if d.Resolution != "" {
+				s += " · " + d.Resolution
+			}
+			s += " · " + d.Status + ")"
+			dispStrs = append(dispStrs, s)
+		}
+		metaParts = append(metaParts, "Monitor: "+strings.Join(dispStrs, ", "))
+	} else if len(g.ConnectedOutputs) > 0 {
 		metaParts = append(metaParts, "Active Output: "+strings.Join(g.ConnectedOutputs, ", "))
 	}
 	if len(g.ExternalPorts) > 0 {
@@ -1002,15 +1115,29 @@ func (a *App) vmsSections(rep *model.SystemReport) []layout.Widget {
 	allVMs = append(allVMs, rep.Type1VMs...)
 	allVMs = append(allVMs, rep.OtherVMs...)
 
-	items = append(items, func(gtx layout.Context) layout.Dimensions {
-		return sectionHeading(gtx, a.theme, "Virtual Machines")
-	})
+	if len(a.vmRowClicks) < len(allVMs) {
+		extra := make([]widget.Clickable, len(allVMs)-len(a.vmRowClicks))
+		a.vmRowClicks = append(a.vmRowClicks, extra...)
+	}
+	if len(a.vmExpandAnim) < len(allVMs) {
+		extra := make([]float32, len(allVMs)-len(a.vmExpandAnim))
+		a.vmExpandAnim = append(a.vmExpandAnim, extra...)
+	}
+	if a.selectedVM >= len(allVMs) {
+		a.selectedVM = -1
+	}
 
 	items = append(items, func(gtx layout.Context) layout.Dimensions {
-		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, fmt.Sprintf("Virtual Machines (%d)", len(allVMs)))
+	})
+
+	// Single-open animated accordion VM list
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		a.stepVMAnimations(gtx, len(allVMs))
+		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}, func(gtx layout.Context) layout.Dimensions {
 			if len(allVMs) == 0 {
-				return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					msg := "No QEMU/KVM, Libvirt, Proxmox, or VirtualBox virtual machines detected on this host."
+				return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(14), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					msg := "No Virt Manager, QEMU/KVM, Libvirt, Proxmox, or VirtualBox virtual machines detected on this host."
 					if !isLinux {
 						msg = "No Hyper V, WSL 2, VMware, or VirtualBox virtual machines found."
 						if !rep.Host.IsElevated {
@@ -1025,12 +1152,15 @@ func (a *App) vmsSections(rep *model.SystemReport) []layout.Widget {
 
 			var rows []layout.FlexChild
 			for i, vm := range allVMs {
+				idx := i
 				v := vm
-				if i > 0 {
+				selected := idx == a.selectedVM
+				anim := a.vmExpandAnim[idx]
+				if idx > 0 {
 					rows = append(rows, layout.Rigid(divider))
 				}
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.layoutVMRow(gtx, v)
+					return a.layoutVMRow(gtx, v, &a.vmRowClicks[idx], selected, anim)
 				}))
 			}
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
@@ -1089,47 +1219,310 @@ func (a *App) vmsSections(rep *model.SystemReport) []layout.Widget {
 	return items
 }
 
-func (a *App) layoutVMRow(gtx layout.Context, vm model.VirtualMachine) layout.Dimensions {
+func (a *App) stepVMAnimations(gtx layout.Context, count int) {
+	const animDuration = 200 * time.Millisecond
+	now := gtx.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var dt float32
+	if !a.vmLastAnim.IsZero() {
+		elapsed := now.Sub(a.vmLastAnim)
+		if elapsed > 50*time.Millisecond {
+			elapsed = 50 * time.Millisecond
+		}
+		if elapsed > 0 {
+			dt = float32(elapsed) / float32(animDuration)
+		}
+	}
+
+	animating := false
+	for i := count; i < len(a.vmExpandAnim); i++ {
+		a.vmExpandAnim[i] = 0
+	}
+	for i := 0; i < count && i < len(a.vmExpandAnim); i++ {
+		target := float32(0)
+		if i == a.selectedVM {
+			target = 1
+		}
+		cur := a.vmExpandAnim[i]
+		if cur == target {
+			continue
+		}
+		step := dt
+		if step == 0 {
+			if a.vmLastAnim.IsZero() {
+				// First frame of a new transition: schedule next frame immediately
+				animating = true
+				continue
+			}
+			// Fallback step if frame clock didn't advance (e.g. headless render)
+			step = float32(16*time.Millisecond) / float32(animDuration)
+		}
+		if cur < target {
+			cur += step
+			if cur > target {
+				cur = target
+			}
+		} else {
+			cur -= step
+			if cur < target {
+				cur = target
+			}
+		}
+		a.vmExpandAnim[i] = cur
+		if cur != target {
+			animating = true
+		}
+	}
+
+	if animating {
+		a.vmLastAnim = now
+		gtx.Execute(op.InvalidateCmd{})
+	} else {
+		a.vmLastAnim = time.Time{}
+	}
+}
+
+func (a *App) layoutVMRow(gtx layout.Context, vm model.VirtualMachine, clk *widget.Clickable, selected bool, anim float32) layout.Dimensions {
 	dot := Palette.StatusNeutral
 	if strings.EqualFold(vm.State, "Running") {
 		dot = Palette.StatusGreen
 	}
-	meta := fmt.Sprintf("%s · %s", strings.ReplaceAll(vm.Hypervisor, "-", " "), strings.ReplaceAll(vm.Type, "-", " "))
+	var parts []string
+	parts = append(parts, strings.ReplaceAll(vm.Hypervisor, "-", " "))
+	if vm.VCPUs > 0 {
+		parts = append(parts, fmt.Sprintf("%d vCPUs", vm.VCPUs))
+	}
 	if vm.MemoryMB > 0 {
-		meta += fmt.Sprintf(" · %d MB RAM", vm.MemoryMB)
+		parts = append(parts, formatVMMemory(vm.MemoryMB))
+	}
+	if vm.Firmware != "" {
+		parts = append(parts, vm.Firmware)
 	}
 	if vm.GPUAttachmentMode != "" && vm.GPUAttachmentMode != "None" {
-		meta += " · GPU: " + strings.ReplaceAll(vm.GPUAttachmentMode, "-", " ")
+		parts = append(parts, "GPU: "+strings.ReplaceAll(vm.GPUAttachmentMode, "-", " "))
+	}
+	meta := strings.Join(parts, " · ")
+
+	bg := color.NRGBA{}
+	border := color.NRGBA{}
+	if selected {
+		bg = Palette.SurfaceHover
+		border = Palette.BorderStrong
+	} else if clk.Hovered() {
+		bg = withAlpha(Palette.SurfaceHover, 0x99)
 	}
 
-	return layout.Inset{Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return iconBox(gtx, assets.IconForHypervisor(vm.HypervisorID), unit.Dp(36))
-			}),
-			layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+	chevron := ">"
+	if selected {
+		chevron = "v"
+	}
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return flatBox(gtx, bg, border, unit.Dp(6), layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(10), Right: unit.Dp(10)}, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return iconBox(gtx, assets.IconForHypervisor(vm.HypervisorID), unit.Dp(36))
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									l := material.Body1(a.theme, strings.ReplaceAll(vm.Name, "-", " "))
+									l.TextSize = unit.Sp(13)
+									l.Font.Weight = font.SemiBold
+									l.Color = Palette.TextPrimary
+									return l.Layout(gtx)
+								}),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									l := material.Body2(a.theme, meta)
+									l.TextSize = unit.Sp(11)
+									l.Color = Palette.TextMuted
+									return l.Layout(gtx)
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return statusLabel(gtx, a.theme, vm.State, dot)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							l := material.Body2(a.theme, chevron)
+							l.TextSize = unit.Sp(12)
+							l.Font.Weight = font.Bold
+							l.Color = Palette.TextMuted
+							return l.Layout(gtx)
+						}),
+					)
+				})
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if anim <= 0.001 {
+				return layout.Dimensions{}
+			}
+			// Ease-out cubic curve for smooth drop-down expansion & collapse
+			inv := 1 - anim
+			ease := 1 - inv*inv*inv
+
+			macro := op.Record(gtx.Ops)
+			dims := a.layoutVMInlineDetails(gtx, vm)
+			call := macro.Stop()
+
+			visibleH := int(float32(dims.Size.Y) * ease)
+			if visibleH <= 0 {
+				return layout.Dimensions{}
+			}
+			stack := clip.Rect{Max: image.Pt(dims.Size.X, visibleH)}.Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			stack.Pop()
+			return layout.Dimensions{Size: image.Pt(dims.Size.X, visibleH)}
+		}),
+	)
+}
+
+func (a *App) layoutVMInlineDetails(gtx layout.Context, vm model.VirtualMachine) layout.Dimensions {
+	vcpuVal := "Unknown"
+	if vm.VCPUs > 0 {
+		vcpuVal = fmt.Sprintf("%d vCPUs", vm.VCPUs)
+		if vm.CPUModel != "" {
+			vcpuVal += " (" + vm.CPUModel + ")"
+		}
+	}
+	memVal := "Unknown"
+	if vm.MemoryMB > 0 {
+		memVal = formatVMMemory(vm.MemoryMB)
+	}
+	fwVal := vm.Firmware
+	if vm.Machine != "" {
+		if fwVal != "" {
+			fwVal += " · " + vm.Machine
+		} else {
+			fwVal = vm.Machine
+		}
+	}
+	if fwVal == "" {
+		fwVal = vm.Type
+	}
+
+	gpuVal := vm.GPUAttachmentMode
+	if gpuVal == "" {
+		gpuVal = "None"
+	}
+	gpuCol := Palette.TextPrimary
+	if vm.GPUAttached {
+		gpuCol = Palette.StatusGreen
+	}
+
+	connParts := []string{}
+	if vm.ConnectionURI != "" {
+		connParts = append(connParts, vm.ConnectionURI)
+	}
+	if vm.Arch != "" {
+		connParts = append(connParts, vm.Arch)
+	}
+	if vm.Autostart {
+		connParts = append(connParts, "Autostart On")
+	} else {
+		connParts = append(connParts, "Autostart Off")
+	}
+
+	detailRow := func(label, val string) layout.FlexChild {
+		return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						l := material.Body1(a.theme, vm.Name)
-						l.TextSize = unit.Sp(13)
-						l.Font.Weight = font.SemiBold
-						l.Color = Palette.TextPrimary
-						return l.Layout(gtx)
-					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						l := material.Body2(a.theme, meta)
+						cGtx := gtx
+						cGtx.Constraints.Min.X = gtx.Dp(unit.Dp(170))
+						cGtx.Constraints.Max.X = gtx.Dp(unit.Dp(170))
+						l := material.Body2(a.theme, label)
 						l.TextSize = unit.Sp(11)
 						l.Color = Palette.TextMuted
+						return l.Layout(cGtx)
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						l := material.Body2(a.theme, val)
+						l.TextSize = unit.Sp(11.5)
+						l.Color = Palette.TextBody
 						return l.Layout(gtx)
 					}),
 				)
-			}),
-			layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return statusLabel(gtx, a.theme, vm.State, dot)
-			}),
-		)
+			})
+		})
+	}
+
+	return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(10), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return flatBox(gtx, Palette.Canvas, Palette.Border, unit.Dp(6), layout.UniformInset(unit.Dp(14)), func(gtx layout.Context) layout.Dimensions {
+			children := []layout.FlexChild{
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return kvBlock(gtx, a.theme, "vCPUs & Model", vcpuVal, Palette.TextPrimary)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+						layout.Flexed(0.85, func(gtx layout.Context) layout.Dimensions {
+							return kvBlock(gtx, a.theme, "Memory", memVal, Palette.TextPrimary)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+						layout.Flexed(1.1, func(gtx layout.Context) layout.Dimensions {
+							return kvBlock(gtx, a.theme, "Firmware & Machine", fwVal, Palette.TextPrimary)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+						layout.Flexed(1.1, func(gtx layout.Context) layout.Dimensions {
+							return kvBlock(gtx, a.theme, "GPU / Display", gpuVal, gpuCol)
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				layout.Rigid(divider),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+			}
+
+			if len(connParts) > 0 {
+				children = append(children, detailRow("Connection & Boot", strings.Join(connParts, " · ")))
+			}
+
+			disksVal := "None"
+			if len(vm.Disks) > 0 {
+				disksVal = strings.Join(vm.Disks, "\n")
+			}
+			children = append(children, detailRow("Storage Disks", disksVal))
+
+			netsVal := "None"
+			if len(vm.Networks) > 0 {
+				netsVal = strings.Join(vm.Networks, ", ")
+			}
+			children = append(children, detailRow("Network Interfaces", netsVal))
+
+			pciVal := "None attached (no VFIO hostdev in XML)"
+			if len(vm.PCIDevices) > 0 {
+				pciVal = strings.Join(vm.PCIDevices, ", ")
+			}
+			children = append(children, detailRow("PCIe Passthrough", pciVal))
+
+			if vm.ID != "" {
+				children = append(children, detailRow("VM UUID", vm.ID))
+			}
+			if vm.Notes != "" {
+				children = append(children, detailRow("Notes", vm.Notes))
+			}
+
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+		})
 	})
+}
+
+func formatVMMemory(mb uint64) string {
+	if mb >= 1024 && mb%1024 == 0 {
+		return fmt.Sprintf("%d GB (%d MB)", mb/1024, mb)
+	}
+	if mb >= 1024 {
+		return fmt.Sprintf("%.1f GB (%d MB)", float64(mb)/1024.0, mb)
+	}
+	return fmt.Sprintf("%d MB", mb)
 }

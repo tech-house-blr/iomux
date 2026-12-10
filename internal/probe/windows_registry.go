@@ -72,6 +72,8 @@ func probeWindowsHostInfo() model.HostInfo {
 	info.IsServerSKU = strings.Contains(strings.ToLower(installType), "server") ||
 		strings.Contains(strings.ToLower(productName), "server") ||
 		strings.Contains(strings.ToLower(editionID), "server")
+	info.BootManager = "Windows Boot Manager"
+	info.BootManagerConfig = "BCD Store"
 
 	return info
 }

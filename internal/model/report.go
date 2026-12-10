@@ -36,9 +36,11 @@ type HostInfo struct {
 	KernelVersion    string `json:"kernel_version,omitempty"`
 	KernelCmdline    string `json:"kernel_cmdline,omitempty"`
 	InstallationType string `json:"installation_type"`
-	IsServerSKU      bool   `json:"is_server_sku"`
-	IsElevated       bool   `json:"is_elevated"`
-	FirmwareType     string `json:"firmware_type,omitempty"`
+	IsServerSKU       bool   `json:"is_server_sku"`
+	IsElevated        bool   `json:"is_elevated"`
+	FirmwareType      string `json:"firmware_type,omitempty"`
+	BootManager       string `json:"boot_manager,omitempty"`
+	BootManagerConfig string `json:"boot_manager_config,omitempty"`
 }
 
 // CPUInfo captures processor virtualization extensions and IOMMU hints.
@@ -129,17 +131,28 @@ type DriverStatus struct {
 
 // VirtualMachine represents a discovered Type-1 or Type-2 VM on the machine.
 type VirtualMachine struct {
-	Name              string `json:"name"`
-	ID                string `json:"id,omitempty"`
-	Hypervisor        string `json:"hypervisor"`
-	HypervisorID      string `json:"hypervisor_id"` // hyperv, wsl2, vmware, vbox
-	Type              string `json:"type"`          // Type-1 VM (Gen 2), Type-1 Utility VM (WSL 2), etc.
-	State             string `json:"state"`
-	MemoryMB          uint64 `json:"memory_mb,omitempty"`
-	Version           string `json:"version,omitempty"`
-	GPUAttached       bool   `json:"gpu_attached"`
-	GPUAttachmentMode string `json:"gpu_attachment_mode,omitempty"`
-	Notes             string `json:"notes,omitempty"`
+	Name              string   `json:"name"`
+	ID                string   `json:"id,omitempty"`
+	Hypervisor        string   `json:"hypervisor"`
+	HypervisorID      string   `json:"hypervisor_id"` // hyperv, wsl2, kvm, virtmgr, vmware, vbox
+	Type              string   `json:"type"`
+	State             string   `json:"state"`
+	VCPUs             int      `json:"vcpus,omitempty"`
+	CPUModel          string   `json:"cpu_model,omitempty"`
+	MemoryMB          uint64   `json:"memory_mb,omitempty"`
+	Arch              string   `json:"arch,omitempty"`
+	Machine           string   `json:"machine,omitempty"`
+	Firmware          string   `json:"firmware,omitempty"`
+	ConnectionURI     string   `json:"connection_uri,omitempty"`
+	Autostart         bool     `json:"autostart,omitempty"`
+	Version           string   `json:"version,omitempty"`
+	VideoModel        string   `json:"video_model,omitempty"`
+	Disks             []string `json:"disks,omitempty"`
+	Networks          []string `json:"networks,omitempty"`
+	PCIDevices        []string `json:"pci_devices,omitempty"`
+	GPUAttached       bool     `json:"gpu_attached"`
+	GPUAttachmentMode string   `json:"gpu_attachment_mode,omitempty"`
+	Notes             string   `json:"notes,omitempty"`
 }
 
 // GPUDevice represents an installed host graphics adapter and its passthrough readiness.
@@ -164,6 +177,7 @@ type GPUDevice struct {
 	CompanionDevices   []string                `json:"companion_devices,omitempty"`
 	RenderNode         string                  `json:"render_node,omitempty"`
 	ConnectedOutputs   []string                `json:"connected_outputs,omitempty"`
+	AttachedDisplays   []AttachedDisplay       `json:"attached_displays,omitempty"`
 	ExternalPorts      []string                `json:"external_ports,omitempty"`
 	HasInternalPanel   bool                    `json:"has_internal_panel,omitempty"`
 	Status             string                  `json:"status,omitempty"`
@@ -172,6 +186,15 @@ type GPUDevice struct {
 	Partitionable      bool                    `json:"partitionable"`
 	PartitionPath      string                  `json:"partition_path,omitempty"`
 	Readiness          GPUPassthroughReadiness `json:"readiness"`
+}
+
+// AttachedDisplay describes a physical monitor or internal panel currently hooked up to a GPU.
+type AttachedDisplay struct {
+	Port       string `json:"port"`
+	Name       string `json:"name,omitempty"`
+	Resolution string `json:"resolution,omitempty"`
+	Status     string `json:"status"` // Active, Standby, Connected
+	IsInternal bool   `json:"is_internal,omitempty"`
 }
 
 // PassthroughCheck grades a single OS-appropriate passthrough or GPU-sharing capability.
