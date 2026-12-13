@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	gioui.org v0.10.3
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
