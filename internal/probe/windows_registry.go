@@ -277,4 +277,3 @@ func probeRegistryWSLDistros() (defaultVersion int, distros []model.WSLDistro) {
 	}
 	return defaultVersion, distros
 }
-

@@ -28,16 +28,16 @@ type SystemReport struct {
 
 // HostInfo captures host operating system details and SKU eligibility.
 type HostInfo struct {
-	Hostname         string `json:"hostname"`
-	OS               string `json:"os"`
-	Arch             string `json:"arch"`
-	ProductName      string `json:"product_name"`
-	EditionID        string `json:"edition_id"`
-	DisplayVersion   string `json:"display_version"`
-	BuildNumber      string `json:"build_number"`
-	KernelVersion    string `json:"kernel_version,omitempty"`
-	KernelCmdline    string `json:"kernel_cmdline,omitempty"`
-	InstallationType string `json:"installation_type"`
+	Hostname          string `json:"hostname"`
+	OS                string `json:"os"`
+	Arch              string `json:"arch"`
+	ProductName       string `json:"product_name"`
+	EditionID         string `json:"edition_id"`
+	DisplayVersion    string `json:"display_version"`
+	BuildNumber       string `json:"build_number"`
+	KernelVersion     string `json:"kernel_version,omitempty"`
+	KernelCmdline     string `json:"kernel_cmdline,omitempty"`
+	InstallationType  string `json:"installation_type"`
 	IsServerSKU       bool   `json:"is_server_sku"`
 	IsElevated        bool   `json:"is_elevated"`
 	FirmwareType      string `json:"firmware_type,omitempty"`

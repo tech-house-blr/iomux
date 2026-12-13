@@ -87,19 +87,19 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 type psBatchPayload struct {
-	FirmwareType      string                 `json:"firmware_type"`
-	DeviceGuard       *psDeviceGuard         `json:"device_guard"`
-	OptionalFeatures  []psOptionalFeature    `json:"optional_features"`
-	VideoControllers  []psVideoController    `json:"video_controllers"`
-	PnpDisplays       []psPnpDisplay         `json:"pnp_displays"`
-	PartitionableGPUs []psPartitionableGPU   `json:"partitionable_gpus"`
-	HyperVVMs         []psHyperVVM           `json:"hyperv_vms"`
-	HyperVVMError     string                 `json:"hyperv_vm_error"`
-	GPUPCheckError    string                 `json:"gpup_check_error"`
-	IsLaptop          bool                   `json:"is_laptop"`
-	HasDMUXAcpi       bool                   `json:"has_dmux_acpi"`
-	HasOEMMux         bool                   `json:"has_oem_mux"`
-	InternalPanels    int                    `json:"internal_panels"`
+	FirmwareType      string               `json:"firmware_type"`
+	DeviceGuard       *psDeviceGuard       `json:"device_guard"`
+	OptionalFeatures  []psOptionalFeature  `json:"optional_features"`
+	VideoControllers  []psVideoController  `json:"video_controllers"`
+	PnpDisplays       []psPnpDisplay       `json:"pnp_displays"`
+	PartitionableGPUs []psPartitionableGPU `json:"partitionable_gpus"`
+	HyperVVMs         []psHyperVVM         `json:"hyperv_vms"`
+	HyperVVMError     string               `json:"hyperv_vm_error"`
+	GPUPCheckError    string               `json:"gpup_check_error"`
+	IsLaptop          bool                 `json:"is_laptop"`
+	HasDMUXAcpi       bool                 `json:"has_dmux_acpi"`
+	HasOEMMux         bool                 `json:"has_oem_mux"`
+	InternalPanels    int                  `json:"internal_panels"`
 }
 
 type psDeviceGuard struct {
@@ -110,20 +110,20 @@ type psDeviceGuard struct {
 }
 
 type psOptionalFeature struct {
-	Name        string `json:"name"`
-	Caption     string `json:"caption"`
-	InstallState int   `json:"install_state"` // 1=Enabled, 2=Disabled, 3=Absent
+	Name         string `json:"name"`
+	Caption      string `json:"caption"`
+	InstallState int    `json:"install_state"` // 1=Enabled, 2=Disabled, 3=Absent
 }
 
 type psVideoController struct {
-	Name                string `json:"name"`
-	PNPDeviceID         string `json:"pnp_device_id"`
-	AdapterRAM          uint64 `json:"adapter_ram"`
-	DriverVersion       string `json:"driver_version"`
-	Status              string `json:"status"`
+	Name                 string `json:"name"`
+	PNPDeviceID          string `json:"pnp_device_id"`
+	AdapterRAM           uint64 `json:"adapter_ram"`
+	DriverVersion        string `json:"driver_version"`
+	Status               string `json:"status"`
 	AdapterCompatibility string `json:"adapter_compatibility"`
-	CurrentWidth        uint32 `json:"current_width"`
-	CurrentHeight       uint32 `json:"current_height"`
+	CurrentWidth         uint32 `json:"current_width"`
+	CurrentHeight        uint32 `json:"current_height"`
 }
 
 type psPnpDisplay struct {
@@ -140,14 +140,14 @@ type psPartitionableGPU struct {
 }
 
 type psHyperVVM struct {
-	Name        string `json:"name"`
-	ID          string `json:"id"`
-	State       string `json:"state"`
-	Generation  int    `json:"generation"`
-	Version     string `json:"version"`
-	MemoryMB    uint64 `json:"memory_mb"`
-	HasGPUP     bool   `json:"has_gpup"`
-	HasDDA      bool   `json:"has_dda"`
+	Name       string `json:"name"`
+	ID         string `json:"id"`
+	State      string `json:"state"`
+	Generation int    `json:"generation"`
+	Version    string `json:"version"`
+	MemoryMB   uint64 `json:"memory_mb"`
+	HasGPUP    bool   `json:"has_gpup"`
+	HasDDA     bool   `json:"has_dda"`
 }
 
 const windowsBatchProbeScript = `
