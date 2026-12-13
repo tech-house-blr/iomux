@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build & Publish Release Assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Gio Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxfixes-dev \
+            libxxf86vm-dev
+
+      - name: Vet and build Linux & Windows binaries
+        run: |
+          make vet
+          make build-all
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd bin
+          sha256sum iomux-gui iomux-gui.exe > "SHA256SUMS-${GITHUB_REF_NAME}.txt"
+          cat "SHA256SUMS-${GITHUB_REF_NAME}.txt"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            bin/iomux-gui
+            bin/iomux-gui.exe
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              bin/iomux-gui \
+              bin/iomux-gui.exe \
+              "bin/SHA256SUMS-${GITHUB_REF_NAME}.txt" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              bin/iomux-gui \
+              bin/iomux-gui.exe \
+              "bin/SHA256SUMS-${GITHUB_REF_NAME}.txt" \
+              --title "IOMux ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
