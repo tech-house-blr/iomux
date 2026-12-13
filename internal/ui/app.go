@@ -73,6 +73,11 @@ type App struct {
 	vmRowClicks   []widget.Clickable
 	vmExpandAnim  []float32
 	vmLastAnim    time.Time
+	vmPCIBtns     []widget.Clickable
+	vmPCIBusy     bool
+	vmPCIBusyGPU  int
+	vmPCIMsg      string
+	vmPCIErr      bool
 }
 
 // NewApp creates the native Gio application controller.
@@ -85,6 +90,7 @@ func NewApp(w *app.Window) *App {
 		selectedVM:       -1,
 		gpuSwitchingIdx:  -1,
 		pendingSwitchGPU: -1,
+		vmPCIBusyGPU:     -1,
 	}
 	a.scrollList.Axis = layout.Vertical
 	return a
@@ -430,6 +436,10 @@ func (a *App) handleClicks(gtx layout.Context) {
 		}
 		for i := range a.vmRowClicks {
 			if i < vmTotal && a.vmRowClicks[i].Clicked(gtx) {
+				a.mu.Lock()
+				a.vmPCIMsg = ""
+				a.vmPCIErr = false
+				a.mu.Unlock()
 				if a.selectedVM == i {
 					a.selectedVM = -1
 				} else {
@@ -437,9 +447,134 @@ func (a *App) handleClicks(gtx layout.Context) {
 				}
 			}
 		}
+		if a.selectedVM >= 0 && a.selectedVM < vmTotal {
+			for gIdx := range a.vmPCIBtns {
+				if gIdx < gpuTotal && a.vmPCIBtns[gIdx].Clicked(gtx) {
+					a.executeVMPCIAction(a.selectedVM, gIdx)
+				}
+			}
+		}
 	} else {
 		a.selectedVM = -1
 	}
+}
+
+func vmHasPCIDevice(vm model.VirtualMachine, bdf string) bool {
+	target := strings.ToLower(strings.TrimSpace(bdf))
+	if target == "" {
+		return false
+	}
+	for _, dev := range vm.PCIDevices {
+		if strings.ToLower(strings.TrimSpace(dev)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func findOtherVMWithPCIDevice(allVMs []model.VirtualMachine, selfName, bdf string) string {
+	for _, other := range allVMs {
+		if other.Name == selfName {
+			continue
+		}
+		if vmHasPCIDevice(other, bdf) {
+			return other.Name
+		}
+	}
+	return ""
+}
+
+func (a *App) executeVMPCIAction(vmIdx, gpuIdx int) {
+	a.mu.Lock()
+	rep := a.report
+	if rep == nil || a.vmPCIBusy || gpuIdx < 0 || gpuIdx >= len(rep.GPUs) {
+		a.mu.Unlock()
+		return
+	}
+	allVMs := make([]model.VirtualMachine, 0, len(rep.Type1VMs)+len(rep.OtherVMs))
+	allVMs = append(allVMs, rep.Type1VMs...)
+	allVMs = append(allVMs, rep.OtherVMs...)
+	if vmIdx < 0 || vmIdx >= len(allVMs) {
+		a.mu.Unlock()
+		return
+	}
+	vm := allVMs[vmIdx]
+	gpu := rep.GPUs[gpuIdx]
+	if gpu.LocationPath == "" {
+		a.mu.Unlock()
+		return
+	}
+
+	attached := vmHasPCIDevice(vm, gpu.LocationPath)
+	isVFIO := gpu.KernelDriver == "vfio-pci" || gpu.KernelDriver == "vfio_pci"
+	if !attached {
+		if !isVFIO {
+			a.vmPCIMsg = "Bind this GPU to VFIO in the Overview tab and reboot before attaching it to a VM."
+			a.vmPCIErr = true
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+		if other := findOtherVMWithPCIDevice(allVMs, vm.Name, gpu.LocationPath); other != "" {
+			a.vmPCIMsg = fmt.Sprintf("GPU %s is already attached to %s. Detach it there first.", gpu.LocationPath, other)
+			a.vmPCIErr = true
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+	}
+
+	uri := vm.ConnectionURI
+	vmName := vm.Name
+	vmRunning := strings.EqualFold(vm.State, "Running")
+	bdf := gpu.LocationPath
+	a.vmPCIBusy = true
+	a.vmPCIBusyGPU = gpuIdx
+	a.vmPCIMsg = ""
+	a.vmPCIErr = false
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+
+	go func() {
+		var msg string
+		var err error
+		if attached {
+			msg, err = bootcfg.DetachPCIGPUFromVM(context.Background(), uri, vmName, bdf, vmRunning)
+		} else {
+			msg, err = bootcfg.AttachPCIGPUToVM(context.Background(), uri, vmName, bdf)
+		}
+
+		a.mu.Lock()
+		a.vmPCIBusy = false
+		a.vmPCIBusyGPU = -1
+		if err != nil {
+			if errors.Is(err, bootcfg.ErrAuthCancelled) {
+				a.vmPCIMsg = "Authentication cancelled; VM PCIe configuration unchanged."
+				a.vmPCIErr = false
+			} else {
+				a.vmPCIMsg = "PCIe passthrough failed: " + err.Error()
+				a.vmPCIErr = true
+			}
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+		if !attached && vmRunning {
+			msg += " Shut down (power off) and start the VM to apply."
+		}
+		a.vmPCIMsg = msg
+		a.vmPCIErr = false
+		a.mu.Unlock()
+		a.triggerAudit()
+	}()
 }
 
 func (a *App) layout(gtx layout.Context) layout.Dimensions {
@@ -1086,11 +1221,19 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, rep *model.SystemReport)
 											return l.Layout(gtx)
 										}),
 									}
-									if isVFIO {
+									if gpu.AssignedVM != "" {
+										vmLbl := "VFIO · " + strings.ReplaceAll(gpu.AssignedVM, "-", " ")
 										titleRow = append(titleRow,
 											layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return pillBadge(gtx, a.theme, "VFIO Passthrough", Palette.StatusGreen, withAlpha(Palette.StatusGreen, 0x18), withAlpha(Palette.StatusGreen, 0x66))
+												return pillBadge(gtx, a.theme, vmLbl, Palette.StatusGreen, rgb(0x0E, 0x1F, 0x14), rgb(0x1E, 0x4D, 0x2E))
+											}),
+										)
+									} else if isVFIO {
+										titleRow = append(titleRow,
+											layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return pillBadge(gtx, a.theme, "VFIO Passthrough", Palette.StatusGreen, rgb(0x0E, 0x1F, 0x14), rgb(0x1E, 0x4D, 0x2E))
 											}),
 										)
 									}
@@ -1098,14 +1241,14 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, rep *model.SystemReport)
 										titleRow = append(titleRow,
 											layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return pillBadge(gtx, a.theme, "VFIO Pending Reboot", Palette.StatusAmber, withAlpha(Palette.StatusAmber, 0x18), withAlpha(Palette.StatusAmber, 0x66))
+												return pillBadge(gtx, a.theme, "VFIO Pending Reboot", Palette.StatusAmber, rgb(0x22, 0x1A, 0x0B), rgb(0x52, 0x3E, 0x12))
 											}),
 										)
 									} else if !gpu.VFIOBootStaged && isVFIO {
 										titleRow = append(titleRow,
 											layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return pillBadge(gtx, a.theme, "Host Pending Reboot", Palette.StatusAmber, withAlpha(Palette.StatusAmber, 0x18), withAlpha(Palette.StatusAmber, 0x66))
+												return pillBadge(gtx, a.theme, "Host Pending Reboot", Palette.StatusAmber, rgb(0x22, 0x1A, 0x0B), rgb(0x52, 0x3E, 0x12))
 											}),
 										)
 									}
@@ -1200,6 +1343,17 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, rep *model.SystemReport)
 }
 
 func formatGPUDisplayStatus(g model.GPUDevice) (label, detail string, col color.NRGBA) {
+	if g.AssignedVM != "" {
+		vmName := strings.ReplaceAll(g.AssignedVM, "-", " ")
+		if strings.EqualFold(g.AssignedVMState, "Running") {
+			return "Passed to " + vmName, "Active in VM (Running)", Palette.StatusGreen
+		}
+		state := g.AssignedVMState
+		if state == "" {
+			state = "Shut off"
+		}
+		return "Assigned to " + vmName, "VFIO Passthrough · VM " + state, Palette.StatusGreen
+	}
 	if g.KernelDriver == "vfio-pci" || g.KernelDriver == "vfio_pci" {
 		return "VFIO Passthrough", "Isolated · Ready for VM", Palette.StatusGreen
 	}
@@ -1883,7 +2037,7 @@ func (a *App) vmsSections(rep *model.SystemReport) []layout.Widget {
 					rows = append(rows, layout.Rigid(divider))
 				}
 				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.layoutVMRow(gtx, v, &a.vmRowClicks[idx], selected, anim)
+					return a.layoutVMRow(gtx, rep, allVMs, v, &a.vmRowClicks[idx], selected, anim)
 				}))
 			}
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
@@ -2007,7 +2161,7 @@ func (a *App) stepVMAnimations(gtx layout.Context, count int) {
 	}
 }
 
-func (a *App) layoutVMRow(gtx layout.Context, vm model.VirtualMachine, clk *widget.Clickable, selected bool, anim float32) layout.Dimensions {
+func (a *App) layoutVMRow(gtx layout.Context, rep *model.SystemReport, allVMs []model.VirtualMachine, vm model.VirtualMachine, clk *widget.Clickable, selected bool, anim float32) layout.Dimensions {
 	dot := Palette.StatusNeutral
 	if strings.EqualFold(vm.State, "Running") {
 		dot = Palette.StatusGreen
@@ -2032,9 +2186,9 @@ func (a *App) layoutVMRow(gtx layout.Context, vm model.VirtualMachine, clk *widg
 	border := color.NRGBA{}
 	if selected {
 		bg = Palette.SurfaceHover
-		border = Palette.BorderStrong
+		border = Palette.Border
 	} else if clk.Hovered() {
-		bg = withAlpha(Palette.SurfaceHover, 0x99)
+		bg = rgb(0x19, 0x19, 0x19)
 	}
 
 	chevron := ">"
@@ -2094,7 +2248,7 @@ func (a *App) layoutVMRow(gtx layout.Context, vm model.VirtualMachine, clk *widg
 			ease := 1 - inv*inv*inv
 
 			macro := op.Record(gtx.Ops)
-			dims := a.layoutVMInlineDetails(gtx, vm)
+			dims := a.layoutVMInlineDetails(gtx, rep, allVMs, vm)
 			call := macro.Stop()
 
 			visibleH := int(float32(dims.Size.Y) * ease)
@@ -2109,7 +2263,7 @@ func (a *App) layoutVMRow(gtx layout.Context, vm model.VirtualMachine, clk *widg
 	)
 }
 
-func (a *App) layoutVMInlineDetails(gtx layout.Context, vm model.VirtualMachine) layout.Dimensions {
+func (a *App) layoutVMInlineDetails(gtx layout.Context, rep *model.SystemReport, allVMs []model.VirtualMachine, vm model.VirtualMachine) layout.Dimensions {
 	vcpuVal := "Unknown"
 	if vm.VCPUs > 0 {
 		vcpuVal = fmt.Sprintf("%d vCPUs", vm.VCPUs)
@@ -2180,7 +2334,7 @@ func (a *App) layoutVMInlineDetails(gtx layout.Context, vm model.VirtualMachine)
 	}
 
 	return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(10), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return flatBox(gtx, Palette.Canvas, Palette.Border, unit.Dp(6), layout.UniformInset(unit.Dp(14)), func(gtx layout.Context) layout.Dimensions {
+		return flatBox(gtx, rgb(0x0E, 0x0E, 0x0E), Palette.Border, unit.Dp(6), layout.UniformInset(unit.Dp(14)), func(gtx layout.Context) layout.Dimensions {
 			children := []layout.FlexChild{
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
@@ -2233,6 +2387,149 @@ func (a *App) layoutVMInlineDetails(gtx layout.Context, vm model.VirtualMachine)
 			}
 			if vm.Notes != "" {
 				children = append(children, detailRow("Notes", vm.Notes))
+			}
+
+			// PCIe GPU Passthrough controls for Linux Libvirt / Virt Manager VMs
+			isLibvirt := strings.EqualFold(rep.Host.OS, "linux") && (vm.HypervisorID == "virtmgr" || vm.HypervisorID == "kvm")
+			if isLibvirt && len(rep.GPUs) > 0 {
+				if len(a.vmPCIBtns) < len(rep.GPUs) {
+					extra := make([]widget.Clickable, len(rep.GPUs)-len(a.vmPCIBtns))
+					a.vmPCIBtns = append(a.vmPCIBtns, extra...)
+				}
+				a.mu.RLock()
+				pciBusy := a.vmPCIBusy
+				pciBusyGPU := a.vmPCIBusyGPU
+				pciMsg := a.vmPCIMsg
+				pciErr := a.vmPCIErr
+				a.mu.RUnlock()
+
+				children = append(children,
+					layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+					layout.Rigid(divider),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						l := material.Body2(a.theme, "GPU PCIe Passthrough")
+						l.TextSize = unit.Sp(11.5)
+						l.Font.Weight = font.SemiBold
+						l.Color = Palette.TextPrimary
+						return l.Layout(gtx)
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+				)
+
+				for gi, g := range rep.GPUs {
+					gIdx := gi
+					gpu := g
+					if gpu.LocationPath == "" {
+						continue
+					}
+					attachedHere := vmHasPCIDevice(vm, gpu.LocationPath)
+					otherVM := findOtherVMWithPCIDevice(allVMs, vm.Name, gpu.LocationPath)
+					isVFIO := gpu.KernelDriver == "vfio-pci" || gpu.KernelDriver == "vfio_pci"
+					cleanGPU := strings.ReplaceAll(gpu.Name, "-", " ")
+
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							rowItems := []layout.FlexChild{
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return iconBox(gtx, assets.IconForGPUVendor(gpu.VendorKey), unit.Dp(26))
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											l := material.Body2(a.theme, cleanGPU)
+											l.TextSize = unit.Sp(12)
+											l.Font.Weight = font.SemiBold
+											l.Color = Palette.TextPrimary
+											return l.Layout(gtx)
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											drv := strings.ReplaceAll(gpu.KernelDriver, "-", "_")
+											sub := gpu.LocationPath
+											if drv != "" {
+												sub += " · " + drv
+											}
+											l := material.Body2(a.theme, sub)
+											l.TextSize = unit.Sp(10.5)
+											l.Color = Palette.TextMuted
+											return l.Layout(gtx)
+										}),
+									)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+							}
+
+							switch {
+							case attachedHere:
+								btnLbl := "Detach GPU"
+								if pciBusy && pciBusyGPU == gIdx {
+									btnLbl = "Detaching..."
+								}
+								rowItems = append(rowItems,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return pillBadge(gtx, a.theme, "Attached", Palette.StatusGreen, rgb(0x0E, 0x1F, 0x14), rgb(0x1E, 0x4D, 0x2E))
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return flatButton(gtx, a.theme, &a.vmPCIBtns[gIdx], btnLbl, false)
+									}),
+								)
+							case otherVM != "":
+								rowItems = append(rowItems,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return pillBadge(gtx, a.theme, "In Use by "+strings.ReplaceAll(otherVM, "-", " "), Palette.StatusAmber, rgb(0x22, 0x1A, 0x0B), rgb(0x52, 0x3E, 0x12))
+									}),
+								)
+							case isVFIO:
+								btnLbl := "Attach GPU"
+								if pciBusy && pciBusyGPU == gIdx {
+									btnLbl = "Attaching..."
+								}
+								rowItems = append(rowItems,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return pillBadge(gtx, a.theme, "VFIO Ready", Palette.StatusGreen, rgb(0x0E, 0x1F, 0x14), rgb(0x1E, 0x4D, 0x2E))
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return flatButton(gtx, a.theme, &a.vmPCIBtns[gIdx], btnLbl, false)
+									}),
+								)
+							default:
+								rowItems = append(rowItems,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, "Bind to VFIO in Overview first")
+										l.TextSize = unit.Sp(10.5)
+										l.Color = Palette.TextDim
+										return l.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return pillBadge(gtx, a.theme, "Needs VFIO", Palette.TextMuted, Palette.Surface, Palette.Border)
+									}),
+								)
+							}
+
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, rowItems...)
+						})
+					}))
+				}
+
+				if pciMsg != "" {
+					msgCol := Palette.StatusGreen
+					if pciErr {
+						msgCol = Palette.StatusRed
+					}
+					children = append(children,
+						layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							l := material.Body2(a.theme, pciMsg)
+							l.TextSize = unit.Sp(11)
+							l.Color = msgCol
+							return l.Layout(gtx)
+						}),
+					)
+				}
 			}
 
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)

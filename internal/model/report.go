@@ -171,6 +171,8 @@ type GPUDevice struct {
 	VRAMDisplay        string                  `json:"vram_display"`
 	KernelDriver       string                  `json:"kernel_driver,omitempty"`
 	VFIOBootStaged     bool                    `json:"vfio_boot_staged,omitempty"`
+	AssignedVM         string                  `json:"assigned_vm,omitempty"`
+	AssignedVMState    string                  `json:"assigned_vm_state,omitempty"`
 	DriverVersion      string                  `json:"driver_version,omitempty"`
 	DriverProvider     string                  `json:"driver_provider,omitempty"`
 	WDDMVersion        string                  `json:"wddm_version,omitempty"`

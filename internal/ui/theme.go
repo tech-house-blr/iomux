@@ -71,7 +71,7 @@ func newDarkTheme() *material.Theme {
 func statusColor(level string) color.NRGBA {
 	s := level
 	switch s {
-	case "ok", "none", "Ready", "Eligible", "Running", "Enabled", "Active", "Standby (IOMMU Ready)", "Ready (/dev/kvm)", "Ready (Libvirt)", "Supported", "Supported (Advanced Optimus)", "Hybrid Mode (iGPU Panel)", "Hybrid Mode":
+	case "ok", "none", "Ready", "Eligible", "Running", "Enabled", "Active", "Standby (IOMMU Ready)", "Running (/dev/kvm)", "Running (Libvirt)", "Ready (/dev/kvm)", "Ready (Libvirt)", "Supported", "Supported (Advanced Optimus)", "Hybrid Mode (iGPU Panel)", "Hybrid Mode":
 		return Palette.StatusGreen
 	case "warn", "warning", "Needs Hyper-V", "Needs Hyper V", "Needs WSL 2", "Needs IOMMU", "Shared Group", "Single-GPU Host", "Single GPU Host", "Check Drivers", "Check Driver", "Limited", "Primary GPU Warning", "Likely Ready", "Modules Unloaded", "Discrete Mode (dGPU Panel)", "Discrete Mode (dGPU Only)", "Configured (Reboot Required)", "Disabled (Reboot Required)", "Inactive":
 		return Palette.StatusAmber

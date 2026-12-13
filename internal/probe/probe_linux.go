@@ -40,6 +40,7 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 	muxInfo := probeLinuxDisplayMux(gpus, mods)
 	iommuInfo := probeLinuxIOMMUInfo(hostInfo, cpuInfo, rawCmdline)
 	type1VMs, otherVMs := probeLinuxVMs(ctx, procs)
+	assignGPUOwners(gpus, type1VMs, otherVMs)
 	hvEntries := buildLinuxHypervisors(cpuidInfo, cpuInfo, mods, procs, gpus, type1VMs)
 
 	report := &model.SystemReport{
@@ -1841,6 +1842,19 @@ func probeLinuxVMs(ctx context.Context, procs linuxProcInfo) (type1 []model.Virt
 					if xmlBytes, err := runBoundedCommand(xmlCtx, 2*time.Second, virshBin, "-c", uri, "dumpxml", "--", row.name); err == nil {
 						enrichVMFromLibvirtXML(&vm, xmlBytes)
 					}
+					// If the VM is running and live XML has no PCIe hostdev yet, also check
+					// --inactive XML so newly attached GPUs awaiting a cold boot are detected.
+					if strings.EqualFold(vm.State, "Running") && len(vm.PCIDevices) == 0 && xmlCtx.Err() == nil {
+						if inactBytes, err := runBoundedCommand(xmlCtx, 2*time.Second, virshBin, "-c", uri, "dumpxml", "--inactive", "--", row.name); err == nil {
+							var tmpVM model.VirtualMachine
+							enrichVMFromLibvirtXML(&tmpVM, inactBytes)
+							if len(tmpVM.PCIDevices) > 0 {
+								vm.PCIDevices = tmpVM.PCIDevices
+								vm.GPUAttached = true
+								vm.GPUAttachmentMode = "VFIO PCIe (" + strings.Join(tmpVM.PCIDevices, ", ") + " · Pending VM Cold Boot)"
+							}
+						}
+					}
 				}
 				if uri == "qemu:///system" && fileExists(filepath.Join("/etc/libvirt/qemu/autostart", row.name+".xml")) {
 					vm.Autostart = true
@@ -1938,6 +1952,38 @@ func probeLinuxVMs(ctx context.Context, procs linuxProcInfo) (type1 []model.Virt
 	}
 
 	return type1, other
+}
+
+func assignGPUOwners(gpus []model.GPUDevice, type1VMs, otherVMs []model.VirtualMachine) {
+	allVMs := make([]model.VirtualMachine, 0, len(type1VMs)+len(otherVMs))
+	allVMs = append(allVMs, type1VMs...)
+	allVMs = append(allVMs, otherVMs...)
+	if len(gpus) == 0 || len(allVMs) == 0 {
+		return
+	}
+	for i := range gpus {
+		bdf := strings.ToLower(strings.TrimSpace(gpus[i].LocationPath))
+		if bdf == "" {
+			continue
+		}
+		for _, vm := range allVMs {
+			matched := false
+			for _, dev := range vm.PCIDevices {
+				if strings.ToLower(strings.TrimSpace(dev)) == bdf {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			// Prefer a Running VM if multiple VMs reference the same PCIe GPU
+			if gpus[i].AssignedVM == "" || strings.EqualFold(vm.State, "Running") {
+				gpus[i].AssignedVM = vm.Name
+				gpus[i].AssignedVMState = vm.State
+			}
+		}
+	}
 }
 
 func parseOSRelease(path string) map[string]string {

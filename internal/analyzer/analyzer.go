@@ -157,7 +157,7 @@ func analyzeLinuxHypervisors(r *model.SystemReport) {
 		case "kvm":
 			switch {
 			case h.Active:
-				h.Mode = "Ready (/dev/kvm)"
+				h.Mode = "Running (/dev/kvm)"
 				h.ConflictNote = "In kernel Type 1 hypervisor ready for QEMU, Libvirt, and Proxmox virtual machines."
 			case h.Installed:
 				h.Mode = "Modules Unloaded"
@@ -189,7 +189,7 @@ func analyzeLinuxHypervisors(r *model.SystemReport) {
 
 		case "virtmgr":
 			if h.Active {
-				h.Mode = "Ready (Libvirt)"
+				h.Mode = "Running (Libvirt)"
 				if h.ConflictNote == "" {
 					h.ConflictNote = "Virt Manager & Libvirt daemon active for QEMU/KVM virtual machines."
 				}
