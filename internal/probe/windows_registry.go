@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
-	"github.com/alphacfter/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/model"
 )
 
 type regGPUEntry struct {

@@ -1,4 +1,4 @@
-module github.com/alphacfter/iomux
+module github.com/tech-house-blr/iomux
 
 go 1.27.5
 

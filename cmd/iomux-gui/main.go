@@ -7,7 +7,7 @@ import (
 	"gioui.org/app"
 	"gioui.org/unit"
 
-	"github.com/alphacfter/iomux/internal/ui"
+	"github.com/tech-house-blr/iomux/internal/ui"
 )
 
 func main() {

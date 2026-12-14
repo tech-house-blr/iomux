@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alphacfter/iomux/internal/analyzer"
-	"github.com/alphacfter/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/analyzer"
+	"github.com/tech-house-blr/iomux/internal/model"
 )
 
 var (
