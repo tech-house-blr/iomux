@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"strings"
 
-	"github.com/alphacfter/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/model"
 )
 
 // ProbeCPUID queries raw x86 CPUID leaves to inspect CPU virtualization

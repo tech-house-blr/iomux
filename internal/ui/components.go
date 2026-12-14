@@ -13,7 +13,7 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
-	"github.com/alphacfter/iomux/internal/assets"
+	"github.com/tech-house-blr/iomux/internal/assets"
 )
 
 func fillBackground(gtx layout.Context, c color.NRGBA) {

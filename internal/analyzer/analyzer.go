@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/alphacfter/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/model"
 )
 
 // Analyze evaluates raw hardware, CPUID, driver, MUX/dMUX, VM, and GPU probe outputs

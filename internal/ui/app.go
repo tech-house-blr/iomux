@@ -20,10 +20,10 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
-	"github.com/alphacfter/iomux/internal/assets"
-	"github.com/alphacfter/iomux/internal/bootcfg"
-	"github.com/alphacfter/iomux/internal/model"
-	"github.com/alphacfter/iomux/internal/probe"
+	"github.com/tech-house-blr/iomux/internal/assets"
+	"github.com/tech-house-blr/iomux/internal/bootcfg"
+	"github.com/tech-house-blr/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/probe"
 )
 
 type activeTab int

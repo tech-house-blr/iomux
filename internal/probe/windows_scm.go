@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 
-	"github.com/alphacfter/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/model"
 )
 
 // queryDriversSCM inspects Windows kernel driver and service states using

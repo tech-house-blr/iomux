@@ -21,8 +21,8 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/alphacfter/iomux/internal/analyzer"
-	"github.com/alphacfter/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/analyzer"
+	"github.com/tech-house-blr/iomux/internal/model"
 )
 
 func probePlatform(ctx context.Context) (*model.SystemReport, error) {

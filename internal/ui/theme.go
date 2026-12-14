@@ -6,7 +6,7 @@ import (
 	"gioui.org/text"
 	"gioui.org/widget/material"
 
-	"github.com/alphacfter/iomux/internal/assets"
+	"github.com/tech-house-blr/iomux/internal/assets"
 )
 
 // Palette defines a pure neutral black dark theme (zero blue tint).
