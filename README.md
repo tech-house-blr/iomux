@@ -113,7 +113,7 @@ Issues and pull requests are welcome. Please open an issue first for anything la
 
 ## Security
 
-Because IOMux can write to boot config and run `virsh` as root, it only calls tools from trusted system paths and refuses to follow symlinks when it writes files. If you find a security problem, please don't post the details in a public issue. Contact the maintainers directly instead.
+Because IOMux can write to boot config and run `virsh` as root, it only calls tools from trusted system paths and refuses to follow symlinks when it writes files. If you find a security problem, please don't open a public issue. Report it privately through GitHub's private vulnerability reporting (Security tab, "Report a vulnerability"). See [SECURITY.md](SECURITY.md).
 
 ## License
 
