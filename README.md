@@ -1,8 +1,5 @@
-<h1 align="center">IOMux</h1>
-
 <p align="center">
-  A GPU manager for people running more than one instance.<br>
-  See what your machine can pass through, set it up, and hand a GPU to a VM, all from one window.
+  <img src="assets/readme-banner.png" alt="IOMux: a GPU manager for people running more than one instance" width="100%">
 </p>
 
 <p align="center">
@@ -55,7 +52,7 @@ Grab the binary for your system from the [releases page](https://github.com/tech
 Each release has a `SHA256SUMS` file. Check the download before you run it:
 
 ```sh
-sha256sum -c SHA256SUMS-v1.0.0.txt
+sha256sum -c SHA256SUMS-v1.0.1.txt
 ```
 
 On Linux, make it executable and run it:
