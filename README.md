@@ -8,6 +8,7 @@
 <p align="center">
   <a href="https://github.com/tech-house-blr/iomux/actions/workflows/ci.yml"><img src="https://github.com/tech-house-blr/iomux/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/tech-house-blr/iomux/releases/latest"><img src="https://img.shields.io/github/v/release/tech-house-blr/iomux" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
 </p>
 
 IOMux is a desktop app that checks whether your computer is ready for GPU passthrough, and on Linux it also does the fiddly setup for you. It looks at your CPU, your GPUs, your monitors and whatever virtualization you have installed, then tells you in plain terms what works, what is in the way, and what to change.
@@ -109,7 +110,7 @@ CI runs the same checks on every push and pull request, and there is a separate 
 
 ## Contributing
 
-Issues and pull requests are welcome. Please open an issue first for anything large. Work happens on a feature branch with conventional commit messages, and `make ci` should pass before you open a PR.
+Issues and pull requests are welcome. Please open an issue first for anything large. Work happens on a feature branch with conventional commit messages, and `make ci` should pass before you open a PR. See [CONTRIBUTING.md](CONTRIBUTING.md), and please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Security
 
@@ -117,4 +118,4 @@ Because IOMux can write to boot config and run `virsh` as root, it only calls to
 
 ## License
 
-No license has been added yet. Until one is, all rights stay with the authors. Made by [Tech House BLR](https://github.com/tech-house-blr).
+[Apache-2.0](LICENSE). Made by [Tech House BLR](https://github.com/tech-house-blr).
