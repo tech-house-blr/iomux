@@ -23,6 +23,7 @@ import (
 	"github.com/tech-house-blr/iomux/internal/assets"
 	"github.com/tech-house-blr/iomux/internal/bootcfg"
 	"github.com/tech-house-blr/iomux/internal/model"
+	"github.com/tech-house-blr/iomux/internal/persist"
 	"github.com/tech-house-blr/iomux/internal/probe"
 )
 
@@ -33,6 +34,7 @@ const (
 	tabGPUs
 	tabIOMMU
 	tabVMs
+	tabSettings
 )
 
 // App owns the native Gio window state and live audit report.
@@ -56,28 +58,35 @@ type App struct {
 	loadErr           string
 	toastMsg          string
 
-	tab           activeTab
-	scrollList    widget.List
-	btnRefresh    widget.Clickable
-	btnExport     widget.Clickable
-	btnTabOver    widget.Clickable
-	btnTabGPUs    widget.Clickable
-	btnTabIOMMU   widget.Clickable
-	btnTabVMs     widget.Clickable
-	btnIOMMUOn    widget.Clickable
-	btnIOMMUOff   widget.Clickable
-	gpuSwitchBtns []widget.Clickable
-	btnGPUConfirm widget.Clickable
-	btnGPUCancel  widget.Clickable
-	selectedVM    int
-	vmRowClicks   []widget.Clickable
-	vmExpandAnim  []float32
-	vmLastAnim    time.Time
-	vmPCIBtns     []widget.Clickable
-	vmPCIBusy     bool
-	vmPCIBusyGPU  int
-	vmPCIMsg      string
-	vmPCIErr      bool
+	tab            activeTab
+	scrollList     widget.List
+	btnRefresh     widget.Clickable
+	btnExport      widget.Clickable
+	btnTabOver     widget.Clickable
+	btnTabGPUs     widget.Clickable
+	btnTabIOMMU    widget.Clickable
+	btnTabVMs      widget.Clickable
+	btnTabSettings widget.Clickable
+	btnIOMMUOn     widget.Clickable
+	btnIOMMUOff    widget.Clickable
+	gpuSwitchBtns  []widget.Clickable
+	btnGPUConfirm  widget.Clickable
+	btnGPUCancel   widget.Clickable
+	selectedVM     int
+	vmRowClicks    []widget.Clickable
+	vmExpandAnim   []float32
+	vmLastAnim     time.Time
+	vmPCIBtns      []widget.Clickable
+	vmPCIBusy      bool
+	vmPCIBusyGPU   int
+	vmPCIMsg       string
+	vmPCIErr       bool
+	persistStatus  persist.Status
+	persistBusy    bool
+	persistMsg     string
+	persistErr     bool
+	btnAppMenu     widget.Clickable
+	btnAutostart   widget.Clickable
 }
 
 // NewApp creates the native Gio application controller.
@@ -126,9 +135,12 @@ func (a *App) triggerAudit() {
 	}
 
 	go func() {
-		rep, err := probe.Run(context.Background())
+		ctx := context.Background()
+		rep, err := probe.Run(ctx)
+		pst := persist.Probe(ctx)
 		a.mu.Lock()
 		a.loading = false
+		a.persistStatus = pst
 		if err != nil {
 			a.loadErr = err.Error()
 		} else {
@@ -399,6 +411,16 @@ func (a *App) handleClicks(gtx layout.Context) {
 		}
 		a.vmLastAnim = time.Time{}
 		a.scrollList.Position = layout.Position{}
+	}
+	if a.btnTabSettings.Clicked(gtx) {
+		a.tab = tabSettings
+		a.scrollList.Position = layout.Position{}
+	}
+	if a.btnAppMenu.Clicked(gtx) {
+		a.toggleAppMenu()
+	}
+	if a.btnAutostart.Clicked(gtx) {
+		a.toggleAutostart()
 	}
 
 	a.mu.RLock()
@@ -721,6 +743,10 @@ func (a *App) layoutTabs(gtx layout.Context, rep *model.SystemReport) layout.Dim
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return tabItem(gtx, a.theme, &a.btnTabVMs, fmt.Sprintf("VMs (%d)", vmCount), a.tab == tabVMs)
 			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(22)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return tabItem(gtx, a.theme, &a.btnTabSettings, "Settings", a.tab == tabSettings)
+			}),
 		)
 	})
 }
@@ -744,6 +770,8 @@ func (a *App) layoutBody(gtx layout.Context, rep *model.SystemReport) layout.Dim
 		items = a.iommuSections(rep)
 	case tabVMs:
 		items = a.vmsSections(rep)
+	case tabSettings:
+		items = a.settingsSections(rep)
 	}
 
 	listStyle := material.List(a.theme, &a.scrollList)
@@ -2545,4 +2573,242 @@ func formatVMMemory(mb uint64) string {
 		return fmt.Sprintf("%.1f GB (%d MB)", float64(mb)/1024.0, mb)
 	}
 	return fmt.Sprintf("%d MB", mb)
+}
+
+func (a *App) toggleAppMenu() {
+	a.mu.Lock()
+	if a.persistBusy {
+		a.mu.Unlock()
+		return
+	}
+	installed := a.persistStatus.AppMenuInstalled
+	a.persistBusy = true
+	a.persistMsg = ""
+	a.persistErr = false
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+
+	go func() {
+		ctx := context.Background()
+		var msg string
+		var err error
+		if installed {
+			msg, err = persist.RemoveAppMenu(ctx)
+		} else {
+			msg, err = persist.InstallAppMenu(ctx, assets.AppIconPNG())
+		}
+		pst := persist.Probe(ctx)
+		a.mu.Lock()
+		a.persistBusy = false
+		a.persistStatus = pst
+		if err != nil {
+			a.persistMsg = "App menu update failed: " + err.Error()
+			a.persistErr = true
+		} else {
+			a.persistMsg = msg
+			a.persistErr = false
+		}
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+	}()
+}
+
+func (a *App) toggleAutostart() {
+	a.mu.Lock()
+	if a.persistBusy {
+		a.mu.Unlock()
+		return
+	}
+	enabled := a.persistStatus.AutostartEnabled
+	a.persistBusy = true
+	a.persistMsg = ""
+	a.persistErr = false
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+
+	go func() {
+		ctx := context.Background()
+		msg, err := persist.SetAutostart(ctx, !enabled, assets.AppIconPNG())
+		pst := persist.Probe(ctx)
+		a.mu.Lock()
+		a.persistBusy = false
+		a.persistStatus = pst
+		if err != nil {
+			a.persistMsg = "Autostart update failed: " + err.Error()
+			a.persistErr = true
+		} else {
+			a.persistMsg = msg
+			a.persistErr = false
+		}
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+	}()
+}
+
+func (a *App) settingsSections(rep *model.SystemReport) []layout.Widget {
+	a.mu.RLock()
+	pst := a.persistStatus
+	busy := a.persistBusy
+	msg := a.persistMsg
+	isErr := a.persistErr
+	a.mu.RUnlock()
+
+	var items []layout.Widget
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, "System Persistence & Startup")
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+			if !pst.Supported {
+				return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					l := material.Body2(a.theme, "Application menu and boot autostart integration is currently supported on Linux desktops.")
+					l.Color = Palette.TextMuted
+					return l.Layout(gtx)
+				})
+			}
+
+			appStatus := "Not Installed"
+			appDot := Palette.StatusNeutral
+			appBtnLbl := "Add to App Menu"
+			if pst.AppMenuInstalled {
+				appStatus = "Installed"
+				appDot = Palette.StatusGreen
+				appBtnLbl = "Remove"
+			}
+			if busy {
+				appBtnLbl = "Working..."
+			}
+
+			autoStatus := "Disabled"
+			autoDot := Palette.StatusNeutral
+			autoBtnLbl := "Enable Autostart"
+			if pst.AutostartEnabled {
+				autoStatus = "Enabled"
+				autoDot = Palette.StatusGreen
+				autoBtnLbl = "Disable Autostart"
+			}
+			if busy {
+				autoBtnLbl = "Working..."
+			}
+
+			appSub := "Install IOMux as an app so you can launch it from your system application menu."
+			autoSub := fmt.Sprintf("Automatically launch IOMux on login using %s.", pst.AutostartBackend)
+
+			rows := []layout.FlexChild{
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return iconBox(gtx, assets.IconAppLogo, unit.Dp(36))
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body1(a.theme, "Install IOMux as an App")
+										l.TextSize = unit.Sp(13)
+										l.Font.Weight = font.SemiBold
+										l.Color = Palette.TextPrimary
+										return l.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, appSub)
+										l.TextSize = unit.Sp(11)
+										l.Color = Palette.TextMuted
+										return l.Layout(gtx)
+									}),
+								)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return statusLabel(gtx, a.theme, appStatus, appDot)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return flatButton(gtx, a.theme, &a.btnAppMenu, appBtnLbl, false)
+							}),
+						)
+					})
+				}),
+				layout.Rigid(divider),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return iconBox(gtx, assets.IconWSL, unit.Dp(36))
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												l := material.Body1(a.theme, "Start on Boot / Login")
+												l.TextSize = unit.Sp(13)
+												l.Font.Weight = font.SemiBold
+												l.Color = Palette.TextPrimary
+												return l.Layout(gtx)
+											}),
+											layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return pillBadge(gtx, a.theme, pst.AutostartBackend, Palette.TextMuted, Palette.SurfaceHover, Palette.Border)
+											}),
+										)
+									}),
+									layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, autoSub)
+										l.TextSize = unit.Sp(11)
+										l.Color = Palette.TextMuted
+										return l.Layout(gtx)
+									}),
+								)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return statusLabel(gtx, a.theme, autoStatus, autoDot)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return flatButton(gtx, a.theme, &a.btnAutostart, autoBtnLbl, false)
+							}),
+						)
+					})
+				}),
+			}
+
+			if msg != "" {
+				msgCol := Palette.StatusGreen
+				if isErr {
+					msgCol = Palette.StatusRed
+				}
+				rows = append(rows,
+					layout.Rigid(divider),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							l := material.Body2(a.theme, msg)
+							l.TextSize = unit.Sp(11.5)
+							l.Color = msgCol
+							return l.Layout(gtx)
+						})
+					}),
+				)
+			}
+
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+
+	return items
 }

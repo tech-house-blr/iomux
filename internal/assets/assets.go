@@ -83,6 +83,16 @@ func IconForHypervisor(id string) IconKey {
 	}
 }
 
+// AppIconPNG returns the raw embedded PNG bytes of the IOMux application logo
+// for installing into desktop icon themes (e.g. ~/.local/share/icons/hicolor).
+func AppIconPNG() []byte {
+	raw, err := embeddedFS.ReadFile("img/" + string(IconAppLogo))
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
 // IconForGPUVendor returns the official vendor logo key for a host GPU.
 func IconForGPUVendor(vendorKey string) IconKey {
 	switch vendorKey {
