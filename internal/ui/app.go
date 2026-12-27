@@ -42,51 +42,56 @@ type App struct {
 	window *app.Window
 	theme  *material.Theme
 
-	mu                sync.RWMutex
-	report            *model.SystemReport
-	loading           bool
-	exporting         bool
-	iommuApplying     bool
-	iommuMsg          string
-	iommuErr          bool
-	gpuSwitching      bool
-	gpuSwitchingIdx   int
-	gpuSwitchMsg      string
-	gpuSwitchErr      bool
-	pendingSwitchGPU  int
-	pendingSwitchWarn string
-	loadErr           string
-	toastMsg          string
+	mu                  sync.RWMutex
+	report              *model.SystemReport
+	loading             bool
+	exporting           bool
+	iommuApplying       bool
+	iommuMsg            string
+	iommuErr            bool
+	pendingIOMMU        bool
+	pendingIOMMUEnable  bool
+	pendingIOMMUPreview string
+	gpuSwitching        bool
+	gpuSwitchingIdx     int
+	gpuSwitchMsg        string
+	gpuSwitchErr        bool
+	pendingSwitchGPU    int
+	pendingSwitchWarn   string
+	loadErr             string
+	toastMsg            string
 
-	tab            activeTab
-	scrollList     widget.List
-	btnRefresh     widget.Clickable
-	btnExport      widget.Clickable
-	btnTabOver     widget.Clickable
-	btnTabGPUs     widget.Clickable
-	btnTabIOMMU    widget.Clickable
-	btnTabVMs      widget.Clickable
-	btnTabSettings widget.Clickable
-	btnIOMMUOn     widget.Clickable
-	btnIOMMUOff    widget.Clickable
-	gpuSwitchBtns  []widget.Clickable
-	btnGPUConfirm  widget.Clickable
-	btnGPUCancel   widget.Clickable
-	selectedVM     int
-	vmRowClicks    []widget.Clickable
-	vmExpandAnim   []float32
-	vmLastAnim     time.Time
-	vmPCIBtns      []widget.Clickable
-	vmPCIBusy      bool
-	vmPCIBusyGPU   int
-	vmPCIMsg       string
-	vmPCIErr       bool
-	persistStatus  persist.Status
-	persistBusy    bool
-	persistMsg     string
-	persistErr     bool
-	btnAppMenu     widget.Clickable
-	btnAutostart   widget.Clickable
+	tab             activeTab
+	scrollList      widget.List
+	btnRefresh      widget.Clickable
+	btnExport       widget.Clickable
+	btnTabOver      widget.Clickable
+	btnTabGPUs      widget.Clickable
+	btnTabIOMMU     widget.Clickable
+	btnTabVMs       widget.Clickable
+	btnTabSettings  widget.Clickable
+	btnIOMMUOn      widget.Clickable
+	btnIOMMUOff     widget.Clickable
+	btnIOMMUConfirm widget.Clickable
+	btnIOMMUCancel  widget.Clickable
+	gpuSwitchBtns   []widget.Clickable
+	btnGPUConfirm   widget.Clickable
+	btnGPUCancel    widget.Clickable
+	selectedVM      int
+	vmRowClicks     []widget.Clickable
+	vmExpandAnim    []float32
+	vmLastAnim      time.Time
+	vmPCIBtns       []widget.Clickable
+	vmPCIBusy       bool
+	vmPCIBusyGPU    int
+	vmPCIMsg        string
+	vmPCIErr        bool
+	persistStatus   persist.Status
+	persistBusy     bool
+	persistMsg      string
+	persistErr      bool
+	btnAppMenu      widget.Clickable
+	btnAutostart    widget.Clickable
 }
 
 // NewApp creates the native Gio application controller.
@@ -194,6 +199,39 @@ func (a *App) exportSnapshot() {
 	}()
 }
 
+func (a *App) requestIOMMUChange(enable bool) {
+	a.mu.Lock()
+	rep := a.report
+	if rep == nil || a.iommuApplying || !rep.IOMMU.CanModify {
+		a.mu.Unlock()
+		return
+	}
+	bootMgr := rep.IOMMU.BootManager
+	cfgPath := rep.IOMMU.ConfigPath
+	cpuVendor := rep.CPU.Vendor
+	preview, err := bootcfg.PreviewIOMMU(bootMgr, cfgPath, cpuVendor, enable)
+	if err != nil {
+		a.iommuMsg = "Cannot plan bootloader update: " + err.Error()
+		a.iommuErr = true
+		a.pendingIOMMU = false
+		a.pendingIOMMUPreview = ""
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+		return
+	}
+	a.iommuMsg = ""
+	a.iommuErr = false
+	a.pendingIOMMU = true
+	a.pendingIOMMUEnable = enable
+	a.pendingIOMMUPreview = preview
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+}
+
 func (a *App) applyIOMMUChange(enable bool) {
 	a.mu.Lock()
 	rep := a.report
@@ -205,6 +243,8 @@ func (a *App) applyIOMMUChange(enable bool) {
 	cfgPath := rep.IOMMU.ConfigPath
 	cpuVendor := rep.CPU.Vendor
 	a.iommuApplying = true
+	a.pendingIOMMU = false
+	a.pendingIOMMUPreview = ""
 	a.iommuMsg = ""
 	a.iommuErr = false
 	a.mu.Unlock()
@@ -270,7 +310,19 @@ func (a *App) requestGPUSwitch(idx int) {
 		return
 	}
 
-	// Evaluate single-monitor, multi-monitor, and shared-IOMMU edge cases before unbinding
+	preview, err := bootcfg.PreviewVFIOBootSwitch(rep.Host.BootManager, rep.Host.BootManagerConfig, gpu.LocationPath, toVFIO)
+	if err != nil {
+		a.gpuSwitchMsg = "Cannot plan boot config update: " + err.Error()
+		a.gpuSwitchErr = true
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+		return
+	}
+
+	var notices []string
+	// Evaluate single-monitor, multi-monitor, and shared-IOMMU edge cases before binding
 	if toVFIO {
 		var thisPorts []string
 		for _, d := range gpu.AttachedDisplays {
@@ -286,39 +338,33 @@ func (a *App) requestGPUSwitch(idx int) {
 			}
 		}
 
-		var warnings []string
 		switch {
 		case len(thisPorts) > 0 && len(otherPorts) == 0:
-			warnings = append(warnings, fmt.Sprintf(
-				"%s drives your only active monitor (%s). Switching to vfio_pci will disable local display output after reboot.",
+			notices = append(notices, fmt.Sprintf(
+				"Warning: %s drives your only active monitor (%s). Switching to vfio_pci will disable local display output after reboot.",
 				strings.ReplaceAll(gpu.Name, "-", " "), strings.Join(thisPorts, ", "),
 			))
 		case len(thisPorts) > 0 && len(otherPorts) > 0:
-			warnings = append(warnings, fmt.Sprintf(
+			notices = append(notices, fmt.Sprintf(
 				"Multi monitor notice: switching %s to vfio_pci will disconnect %s from Linux after reboot (desktop stays active on %s).",
 				strings.ReplaceAll(gpu.Name, "-", " "), strings.Join(thisPorts, ", "), strings.Join(otherPorts, ", "),
 			))
 		}
 		if gpu.IOMMUGroup >= 0 && !gpu.IOMMUGroupIsolated && len(gpu.IOMMUGroupPeers) > 0 {
-			warnings = append(warnings, fmt.Sprintf(
+			notices = append(notices, fmt.Sprintf(
 				"IOMMU Group #%d is shared with: %s.",
 				gpu.IOMMUGroup, strings.Join(gpu.IOMMUGroupPeers, ", "),
 			))
 		}
-
-		if len(warnings) > 0 {
-			a.pendingSwitchGPU = idx
-			a.pendingSwitchWarn = strings.Join(warnings, " ")
-			a.mu.Unlock()
-			if a.window != nil {
-				a.window.Invalidate()
-			}
-			return
-		}
 	}
+	notices = append(notices, preview)
 
+	a.pendingSwitchGPU = idx
+	a.pendingSwitchWarn = strings.Join(notices, " ")
 	a.mu.Unlock()
-	a.executeGPUSwitch(idx, toVFIO)
+	if a.window != nil {
+		a.window.Invalidate()
+	}
 }
 
 func (a *App) executeGPUSwitch(idx int, toVFIO bool) {
@@ -398,10 +444,25 @@ func (a *App) handleClicks(gtx layout.Context) {
 		a.scrollList.Position = layout.Position{}
 	}
 	if a.btnIOMMUOn.Clicked(gtx) {
-		a.applyIOMMUChange(true)
+		a.requestIOMMUChange(true)
 	}
 	if a.btnIOMMUOff.Clicked(gtx) {
-		a.applyIOMMUChange(false)
+		a.requestIOMMUChange(false)
+	}
+	if a.btnIOMMUCancel.Clicked(gtx) {
+		a.mu.Lock()
+		a.pendingIOMMU = false
+		a.pendingIOMMUPreview = ""
+		a.mu.Unlock()
+	}
+	if a.btnIOMMUConfirm.Clicked(gtx) {
+		a.mu.RLock()
+		doConfirm := a.pendingIOMMU
+		enable := a.pendingIOMMUEnable
+		a.mu.RUnlock()
+		if doConfirm {
+			a.applyIOMMUChange(enable)
+		}
 	}
 	if a.btnTabVMs.Clicked(gtx) {
 		a.tab = tabVMs
@@ -1338,7 +1399,7 @@ func (a *App) layoutGPUOverviewList(gtx layout.Context, rep *model.SystemReport)
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return flatButton(gtx, a.theme, &a.btnGPUConfirm, "Confirm Bind", true)
+								return flatButton(gtx, a.theme, &a.btnGPUConfirm, "Confirm & Apply", true)
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1796,6 +1857,8 @@ func (a *App) layoutIOMMUControlCard(gtx layout.Context, rep *model.SystemReport
 	applying := a.iommuApplying
 	statusMsg := a.iommuMsg
 	isErr := a.iommuErr
+	pendingIOMMU := a.pendingIOMMU
+	pendingPreview := a.pendingIOMMUPreview
 	a.mu.RUnlock()
 
 	badgeText := "Inactive"
@@ -1917,7 +1980,31 @@ func (a *App) layoutIOMMUControlCard(gtx layout.Context, rep *model.SystemReport
 			}),
 		}
 
-		if statusMsg != "" {
+		if pendingIOMMU && pendingPreview != "" {
+			children = append(children,
+				layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+				layout.Rigid(divider),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							l := material.Body2(a.theme, pendingPreview)
+							l.TextSize = unit.Sp(11.5)
+							l.Color = Palette.StatusAmber
+							return l.Layout(gtx)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return flatButton(gtx, a.theme, &a.btnIOMMUConfirm, "Confirm & Apply", true)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return flatButton(gtx, a.theme, &a.btnIOMMUCancel, "Cancel", false)
+						}),
+					)
+				}),
+			)
+		} else if statusMsg != "" {
 			msgCol := Palette.StatusGreen
 			if isErr {
 				msgCol = Palette.StatusRed

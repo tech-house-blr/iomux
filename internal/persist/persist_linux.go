@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	binName     = "iomux-gui"
-	desktopName = "iomux.desktop"
-	serviceName = "iomux.service"
-	iconName    = "iomux.png"
+	binName        = "iomux-gui"
+	desktopName    = "iomux.desktop"
+	serviceName    = "iomux.service"
+	iconName       = "iomux.png"
+	maxStderrBytes = 8 * 1024
 )
 
 type linuxPaths struct {
@@ -111,7 +112,7 @@ func Probe(ctx context.Context) Status {
 	return st
 }
 
-// InstallAppMenu copies the running IOMux binary to ~/.local/bin/iomux-gui,
+// InstallAppMenu copies the running IOMux binary to ~/.local/iomux/bin/iomux-gui,
 // installs the embedded app icon, and writes a Freedesktop .desktop launcher.
 func InstallAppMenu(ctx context.Context, iconPNG []byte) (string, error) {
 	p, err := resolvePaths()
@@ -136,7 +137,7 @@ func InstallAppMenu(ctx context.Context, iconPNG []byte) (string, error) {
 }
 
 // RemoveAppMenu removes the Freedesktop .desktop launcher and icon.
-// It keeps ~/.local/bin/iomux-gui intact if autostart is still enabled.
+// It keeps ~/.local/iomux/bin/iomux-gui intact if autostart is still enabled.
 func RemoveAppMenu(ctx context.Context) (string, error) {
 	p, err := resolvePaths()
 	if err != nil {
@@ -257,6 +258,8 @@ WantedBy=graphical-session.target
 
 func quoteDesktopExec(path string) string {
 	clean := stripControlChars(path)
+	// Freedesktop Exec= expands % field codes; double % for literal percent signs.
+	clean = strings.ReplaceAll(clean, "%", "%%")
 	if strings.ContainsAny(clean, " \t\"'\\$`") {
 		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(clean)
 		return `"` + escaped + `"`
@@ -266,6 +269,8 @@ func quoteDesktopExec(path string) string {
 
 func quoteSystemdExec(path string) string {
 	clean := stripControlChars(path)
+	// systemd ExecStart= expands % specifiers; double % for literal percent signs.
+	clean = strings.ReplaceAll(clean, "%", "%%")
 	if strings.ContainsAny(clean, " \t\"'\\") {
 		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(clean)
 		return `"` + escaped + `"`
@@ -290,7 +295,7 @@ func ensureInstalledBinary(dst string) error {
 		return nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", filepath.Dir(dst), err)
 	}
 
@@ -316,7 +321,7 @@ func ensureInstalledBinary(dst string) error {
 		_ = tmp.Close()
 		return fmt.Errorf("copy binary: %w", err)
 	}
-	if err := tmp.Chmod(0o755); err != nil {
+	if err := tmp.Chmod(0o700); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod binary: %w", err)
 	}
@@ -336,7 +341,7 @@ func ensureInstalledBinary(dst string) error {
 
 func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".iomux-cfg-*.tmp")
@@ -403,6 +408,7 @@ func canUseSystemdUser(ctx context.Context) bool {
 	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, sysBin, "--user", "is-active", "graphical-session.target")
+	cmd.Env = sanitizedUserEnv()
 	out, err := cmd.Output()
 	if err == nil && strings.TrimSpace(string(out)) == "active" {
 		return true
@@ -418,6 +424,7 @@ func isSystemdUserEnabled(ctx context.Context) bool {
 	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, sysBin, "--user", "is-enabled", serviceName)
+	cmd.Env = sanitizedUserEnv()
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "enabled"
 }
@@ -435,16 +442,66 @@ func runUserCmd(ctx context.Context, binPath string, args ...string) error {
 	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, binPath, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd.Env = sanitizedUserEnv()
+	stderr := &boundedBuffer{max: maxStderrBytes}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+		msg := cleanStderr(stderr.buf.Bytes())
 		if msg != "" {
 			return fmt.Errorf("%s", msg)
 		}
 		return err
 	}
 	return nil
+}
+
+func sanitizedUserEnv() []string {
+	var clean []string
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "LD_") ||
+			strings.HasPrefix(upper, "PATH=") ||
+			strings.HasPrefix(upper, "ENV=") ||
+			strings.HasPrefix(upper, "BASH_ENV=") ||
+			strings.HasPrefix(upper, "IFS=") {
+			continue
+		}
+		clean = append(clean, kv)
+	}
+	clean = append(clean, "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C")
+	return clean
+}
+
+type boundedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	orig := len(p)
+	rem := b.max - b.buf.Len()
+	if rem <= 0 {
+		return orig, nil
+	}
+	if len(p) > rem {
+		p = p[:rem]
+	}
+	_, _ = b.buf.Write(p)
+	return orig, nil
+}
+
+func cleanStderr(raw []byte) string {
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for _, c := range raw {
+		switch {
+		case c == '\n' || c == '\r' || c == '\t':
+			sb.WriteByte(' ')
+		case c >= 0x20 && c != 0x7F:
+			sb.WriteByte(c)
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 func trustedBin(name string) (string, bool) {

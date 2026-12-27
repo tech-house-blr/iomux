@@ -87,6 +87,78 @@ func SlotPCIIDs(gpuBDF string) ([]string, error) {
 	return ids, nil
 }
 
+// PreviewVFIOBootSwitch returns a human-readable summary of the exact boot
+// configuration files, PCI IDs, and initramfs/bootloader commands that
+// SwitchGPUDriver will apply before requesting elevation.
+func PreviewVFIOBootSwitch(bootManager, configPath, gpuBDF string, toVFIO bool) (string, error) {
+	slotIDs, err := SlotPCIIDs(gpuBDF)
+	if err != nil {
+		return "", err
+	}
+	target, regenCmd, regenArgs, err := resolveBootloaderPlan(bootManager, configPath)
+	if err != nil {
+		return "", err
+	}
+
+	existingBytes, readErr := readBoundedConfig(target, maxBootConfigBytes)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return "", fmt.Errorf("cannot read %s: %w", target, readErr)
+	}
+	var finalIDs []string
+	_, err = transformBootConfig(target, string(existingBytes), func(raw string) string {
+		nextLine, ids := updateVFIOIDsInCmdline(raw, slotIDs, toVFIO)
+		finalIDs = ids
+		return nextLine
+	})
+	if err != nil {
+		return "", err
+	}
+
+	initDropinPath, _, initCmd, initArgs := resolveInitramfsPlan(bootManager, len(finalIDs) > 0)
+	if filepath.Base(initCmd) == "limine-mkinitcpio" {
+		regenCmd = ""
+		regenArgs = nil
+	}
+
+	var parts []string
+	if len(finalIDs) > 0 {
+		parts = append(parts, fmt.Sprintf("set vfio-pci.ids=%s in %s (backup created)", strings.Join(finalIDs, ","), target))
+		modFiles := []string{modprobeVFIOPath}
+		if initDropinPath != "" {
+			modFiles = append(modFiles, initDropinPath)
+		}
+		parts = append(parts, "write "+strings.Join(modFiles, " + "))
+	} else {
+		parts = append(parts, fmt.Sprintf("remove %s from vfio-pci.ids in %s (backup created)", strings.Join(slotIDs, ","), target))
+		rmFiles := []string{modprobeVFIOPath}
+		if initDropinPath != "" {
+			rmFiles = append(rmFiles, initDropinPath)
+		}
+		parts = append(parts, "remove "+strings.Join(rmFiles, " + "))
+	}
+
+	var cmds []string
+	if initCmd != "" {
+		c := filepath.Base(initCmd)
+		if len(initArgs) > 0 {
+			c += " " + strings.Join(initArgs, " ")
+		}
+		cmds = append(cmds, c)
+	}
+	if regenCmd != "" {
+		c := filepath.Base(regenCmd)
+		if len(regenArgs) > 0 {
+			c += " " + strings.Join(regenArgs, " ")
+		}
+		cmds = append(cmds, c)
+	}
+	if len(cmds) > 0 {
+		parts = append(parts, "run "+strings.Join(cmds, " + "))
+	}
+
+	return "Planned boot change: " + strings.Join(parts, ", ") + ".", nil
+}
+
 // SwitchGPUDriver stages a boot-time GPU driver switch between the host driver
 // and vfio-pci by updating vfio-pci.ids in the detected Linux bootloader config
 // and /etc/modprobe.d/iomux-vfio.conf, then regenerating boot entries.

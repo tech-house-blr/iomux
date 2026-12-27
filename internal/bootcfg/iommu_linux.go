@@ -25,6 +25,29 @@ const (
 // ErrAuthCancelled is returned when the user cancels the Polkit pkexec prompt.
 var ErrAuthCancelled = errors.New("authentication cancelled")
 
+// PreviewIOMMU returns a human-readable summary of the exact bootloader config
+// file, kernel parameters, and regeneration tool that ApplyIOMMU will execute
+// before requesting elevation.
+func PreviewIOMMU(bootManager, configPath, cpuVendor string, enable bool) (string, error) {
+	target, regenCmd, regenArgs, err := resolveBootloaderPlan(bootManager, configPath)
+	if err != nil {
+		return "", err
+	}
+	flags := strings.Join(RequiredIOMMUFlags(cpuVendor), " ")
+	action := fmt.Sprintf("add '%s' to %s", flags, target)
+	if !enable {
+		action = fmt.Sprintf("remove IOMMU flags from %s", target)
+	}
+	if regenCmd != "" {
+		tool := filepath.Base(regenCmd)
+		if len(regenArgs) > 0 {
+			tool += " " + strings.Join(regenArgs, " ")
+		}
+		return fmt.Sprintf("Planned boot change: %s (timestamped backup created) and run %s.", action, tool), nil
+	}
+	return fmt.Sprintf("Planned boot change: %s (timestamped backup created).", action), nil
+}
+
 // ApplyIOMMU enables or disables IOMMU kernel parameters in the detected Linux
 // bootloader configuration, creating a timestamped backup and regenerating boot entries.
 func ApplyIOMMU(ctx context.Context, bootManager, configPath, cpuVendor string, enable bool) (string, error) {
