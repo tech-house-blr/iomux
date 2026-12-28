@@ -99,3 +99,27 @@ func TestTransformLimineConfigWhitespaceAndSingleQuotes(t *testing.T) {
 		t.Fatalf("expected in-place single-quoted Limine update:\n%s", gotSQ)
 	}
 }
+
+func TestGrub2MkconfigArgsBLS(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		wantBLS bool
+	}{
+		{name: "unquoted true", content: "GRUB_TIMEOUT=5\nGRUB_ENABLE_BLSCFG=true\n", wantBLS: true},
+		{name: "double quoted true", content: "GRUB_ENABLE_BLSCFG=\"true\"\n", wantBLS: true},
+		{name: "single quoted true", content: "GRUB_ENABLE_BLSCFG='TRUE'\n", wantBLS: true},
+		{name: "commented out", content: "# GRUB_ENABLE_BLSCFG=true\nGRUB_TIMEOUT=5\n", wantBLS: false},
+		{name: "explicit false", content: "GRUB_ENABLE_BLSCFG=false\n", wantBLS: false},
+		{name: "last assignment wins", content: "GRUB_ENABLE_BLSCFG=true\nGRUB_ENABLE_BLSCFG=false\n", wantBLS: false},
+		{name: "empty", content: "", wantBLS: false},
+	}
+	for _, tc := range cases {
+		args := grub2MkconfigArgs(tc.content)
+		got := strings.Join(args, " ")
+		hasBLS := strings.Contains(got, "--update-bls-cmdline")
+		if hasBLS != tc.wantBLS {
+			t.Fatalf("%s: grub2MkconfigArgs=%q, wantBLS=%v", tc.name, got, tc.wantBLS)
+		}
+	}
+}

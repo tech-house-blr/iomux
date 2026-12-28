@@ -145,7 +145,11 @@ func resolveBootloaderPlan(bootManager, configPath string) (target string, regen
 			return target, bin, []string{"-o", "/boot/grub/grub.cfg"}, nil
 		}
 		if bin, ok := trustedBin("grub2-mkconfig"); ok {
-			return target, bin, []string{"-o", "/boot/grub2/grub.cfg"}, nil
+			var content string
+			if raw, rerr := readBoundedConfig(target, maxBootConfigBytes); rerr == nil {
+				content = string(raw)
+			}
+			return target, bin, grub2MkconfigArgs(content), nil
 		}
 		return target, "", nil, nil
 
@@ -172,6 +176,38 @@ func resolveBootloaderPlan(bootManager, configPath string) (target string, regen
 	default:
 		return "", "", nil, fmt.Errorf("automatic IOMMU editing is not supported for boot manager %q", bootManager)
 	}
+}
+
+// grubUsesBLS reports whether /etc/default/grub enables Boot Loader
+// Specification (BLS) entries (Fedora 30+, RHEL 9+).
+func grubUsesBLS(grubDefaultContent string) bool {
+	enabled := false
+	for _, line := range strings.Split(grubDefaultContent, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok || strings.TrimSpace(k) != "GRUB_ENABLE_BLSCFG" {
+			continue
+		}
+		val := strings.Trim(strings.TrimSpace(v), `"'`)
+		enabled = strings.EqualFold(val, "true")
+	}
+	return enabled
+}
+
+// grub2MkconfigArgs returns the arguments for grub2-mkconfig, adding
+// --update-bls-cmdline when BLS is enabled so /boot/loader/entries/*.conf
+// actually picks up kernel command-line changes.
+func grub2MkconfigArgs(grubDefaultContent string) []string {
+	if grubUsesBLS(grubDefaultContent) {
+		return []string{"-o", "/boot/grub2/grub.cfg", "--update-bls-cmdline"}
+	}
+	return []string{"-o", "/boot/grub2/grub.cfg"}
 }
 
 func commitPrivilegedConfig(ctx context.Context, stagedPath, targetPath, backupPath, regenCmd string, regenArgs []string) error {

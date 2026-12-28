@@ -981,6 +981,9 @@ func probeLinuxIOMMUInfo(host model.HostInfo, cpu model.CPUInfo, rawCmdline stri
 			updateCmd = "grub-mkconfig -o /boot/grub/grub.cfg"
 		} else if commandExists("grub2-mkconfig") {
 			updateCmd = "grub2-mkconfig -o /boot/grub2/grub.cfg"
+			if raw, err := readBoundedFile(cfgPath, 256*1024); err == nil && grubConfigUsesBLS(string(raw)) {
+				updateCmd += " --update-bls-cmdline"
+			}
 		}
 		canModify = true
 	case "Proxmox Boot Tool":
@@ -1051,6 +1054,26 @@ func isKernelIOMMUDefaultOn(kernelVer, cpuVendor string, runtimeActive bool, run
 		}
 	}
 	return cpuVendor == "AuthenticAMD"
+}
+
+func grubConfigUsesBLS(grubDefaultContent string) bool {
+	enabled := false
+	for _, line := range strings.Split(grubDefaultContent, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok || strings.TrimSpace(k) != "GRUB_ENABLE_BLSCFG" {
+			continue
+		}
+		val := strings.Trim(strings.TrimSpace(v), `"'`)
+		enabled = strings.EqualFold(val, "true")
+	}
+	return enabled
 }
 
 func readBootloaderKernelCmdlines(bootMgr, cfgPath string) (globalCmdline string, perKernel map[string]string) {
