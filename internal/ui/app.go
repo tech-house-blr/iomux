@@ -281,6 +281,28 @@ func desiredGPUSwitchToVFIO(gpu model.GPUDevice) bool {
 	return !gpu.VFIOBootStaged
 }
 
+// identicalGPUPeers returns the PCI addresses of other GPUs that share the same
+// vendor and device ID as GPUs[idx].
+func identicalGPUPeers(gpus []model.GPUDevice, idx int) []string {
+	if idx < 0 || idx >= len(gpus) {
+		return nil
+	}
+	self := gpus[idx]
+	if self.VendorID == "" || self.DeviceID == "" {
+		return nil
+	}
+	var out []string
+	for j, g := range gpus {
+		if j == idx {
+			continue
+		}
+		if strings.EqualFold(g.VendorID, self.VendorID) && strings.EqualFold(g.DeviceID, self.DeviceID) {
+			out = append(out, g.LocationPath)
+		}
+	}
+	return out
+}
+
 func (a *App) requestGPUSwitch(idx int) {
 	a.mu.Lock()
 	rep := a.report
@@ -356,6 +378,19 @@ func (a *App) requestGPUSwitch(idx int) {
 				gpu.IOMMUGroup, strings.Join(gpu.IOMMUGroupPeers, ", "),
 			))
 		}
+	}
+	if toVFIO {
+		if peers := identicalGPUPeers(rep.GPUs, idx); len(peers) > 0 {
+			notices = append(notices, fmt.Sprintf(
+				"Warning: vfio-pci.ids matches by device ID, so identical GPU(s) %s will also be bound to VFIO on reboot.",
+				strings.Join(peers, ", "),
+			))
+		}
+	} else if gpu.AssignedVM != "" {
+		notices = append(notices, fmt.Sprintf(
+			"Warning: this GPU is still attached to VM %s. Detach it there first, or starting that VM after reboot may fail or freeze the desktop.",
+			strings.ReplaceAll(gpu.AssignedVM, "-", " "),
+		))
 	}
 	notices = append(notices, preview)
 
@@ -1039,6 +1074,8 @@ func (a *App) layoutDisplayMuxCard(gtx layout.Context, m model.DisplayMuxInfo) l
 	portsVal := "None Wired"
 	if len(m.DGPUWiredPorts) > 0 {
 		portsVal = strings.Join(m.DGPUWiredPorts, ", ")
+	} else if m.DGPUOnVFIO {
+		portsVal = "Unavailable (on VFIO)"
 	} else if !m.IsLaptop {
 		portsVal = "Standard GPU Outputs"
 	}
@@ -1639,6 +1676,13 @@ func (a *App) layoutGPUCard(gtx layout.Context, g model.GPUDevice) layout.Dimens
 	switch {
 	case g.VendorID == "":
 		badgeTxt = "Virtual Adapter"
+	case g.KernelDriver == "vfio-pci" || g.KernelDriver == "vfio_pci":
+		badgeTxt = "VFIO Passthrough"
+		if g.AssignedVM != "" {
+			badgeTxt = "VFIO · " + strings.ReplaceAll(g.AssignedVM, "-", " ")
+		}
+		badgeFg = Palette.StatusGreen
+		badgeBorder = withAlpha(Palette.StatusGreen, 0x55)
 	case g.IsDiscrete && !g.IsPrimaryDisplay:
 		badgeTxt = "Discrete · Passthrough Candidate"
 		badgeFg = Palette.StatusGreen

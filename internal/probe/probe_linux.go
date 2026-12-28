@@ -64,37 +64,55 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 
 var vfioIDsParamRe = regexp.MustCompile(`(?i)(?:vfio[-_]pci\.ids=|options\s+vfio[-_]pci\s+ids=)([0-9a-f:,]+)`)
 
+func collectVFIOIDs(text string, into map[string]bool) {
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		for _, m := range vfioIDsParamRe.FindAllStringSubmatch(trimmed, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			for _, part := range strings.Split(m[1], ",") {
+				id := strings.ToLower(strings.TrimSpace(part))
+				if id != "" {
+					into[id] = true
+				}
+			}
+		}
+	}
+}
+
 func markStagedVFIOGPUs(gpus []model.GPUDevice, bootCfgPath string) {
 	if len(gpus) == 0 {
 		return
 	}
 	staged := make(map[string]bool)
+	const maxCandidates = 64
 	candidates := []string{"/etc/modprobe.d/iomux-vfio.conf"}
-	if bootCfgPath != "" && !strings.Contains(bootCfgPath, "*") {
-		candidates = append(candidates, bootCfgPath)
+	// Also honor manual VFIO setups in any modprobe.d drop-in.
+	if m, _ := filepath.Glob("/etc/modprobe.d/*.conf"); len(m) > 0 {
+		candidates = append(candidates, m...)
+	}
+	if bootCfgPath != "" {
+		if strings.Contains(bootCfgPath, "*") {
+			if m, _ := filepath.Glob(bootCfgPath); len(m) > 0 {
+				candidates = append(candidates, m...)
+			}
+		} else {
+			candidates = append(candidates, bootCfgPath)
+		}
+	}
+	if len(candidates) > maxCandidates {
+		candidates = candidates[:maxCandidates]
 	}
 	for _, p := range candidates {
 		raw, err := readBoundedFile(p, 128*1024)
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				continue
-			}
-			for _, m := range vfioIDsParamRe.FindAllStringSubmatch(trimmed, -1) {
-				if len(m) < 2 {
-					continue
-				}
-				for _, part := range strings.Split(m[1], ",") {
-					id := strings.ToLower(strings.TrimSpace(part))
-					if id != "" {
-						staged[id] = true
-					}
-				}
-			}
-		}
+		collectVFIOIDs(string(raw), staged)
 	}
 	if len(staged) == 0 {
 		return
@@ -1463,6 +1481,9 @@ func probeLinuxDisplayMux(gpus []model.GPUDevice, mods map[string]bool) model.Di
 	}
 	if dgpu != nil && len(dgpu.ExternalPorts) > 0 {
 		info.DGPUWiredPorts = dgpu.ExternalPorts
+	} else if dgpu != nil && (dgpu.KernelDriver == "vfio-pci" || dgpu.KernelDriver == "vfio_pci") {
+		// vfio-pci exposes no DRM connectors, so wired ports cannot be read from sysfs.
+		info.DGPUOnVFIO = true
 	}
 
 	var signals []string

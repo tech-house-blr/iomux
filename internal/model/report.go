@@ -247,6 +247,7 @@ type DisplayMuxInfo struct {
 	ActiveRoute        string   `json:"active_route"`
 	InternalPanelOwner string   `json:"internal_panel_owner,omitempty"`
 	DGPUWiredPorts     []string `json:"dgpu_wired_ports,omitempty"`
+	DGPUOnVFIO         bool     `json:"dgpu_on_vfio,omitempty"`
 	Signals            []string `json:"signals,omitempty"`
 	Notes              string   `json:"notes,omitempty"`
 }
