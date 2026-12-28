@@ -1,6 +1,7 @@
 GO          ?= go
 BIN_DIR     := bin
-LDFLAGS     := -s -w
+VERSION     ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev)
+LDFLAGS     := -s -w -X github.com/tech-house-blr/iomux/internal/version.Version=$(VERSION)
 GUI_TAGS    ?= novulkan
 CGO_GUI     ?= 1
 
