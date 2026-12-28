@@ -14,28 +14,28 @@ import (
 	"github.com/tech-house-blr/iomux/internal/version"
 )
 
-// ApplyAndRestart downloads, verifies, and atomically replaces the running
-// Linux binary, saving a backup and pending-verification manifest before
-// spawning the updated binary. On success, the caller should exit promptly.
-func ApplyAndRestart(ctx context.Context, res CheckResult) error {
+// Apply downloads, verifies, and atomically replaces the running Linux binary,
+// saving a backup and pending-verification manifest without restarting yet.
+// Call Restart(exePath) when the user confirms they want to restart.
+func Apply(ctx context.Context, res CheckResult) (string, error) {
 	if os.Geteuid() == 0 {
-		return fmt.Errorf("run IOMux as your regular user (not root) to perform OTA self-updates")
+		return "", fmt.Errorf("run IOMux as your regular user (not root) to perform OTA self updates")
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("locate running binary: %w", err)
+		return "", fmt.Errorf("locate running binary: %w", err)
 	}
 	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
 		exe = resolved
 	}
 	if st, err := os.Lstat(exe); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-		return fmt.Errorf("cannot safely update non-regular executable: %s", exe)
+		return "", fmt.Errorf("cannot safely update non-regular executable: %s", exe)
 	}
 
 	dir := filepath.Dir(exe)
 	stagedPath, actualSHA, err := DownloadAndVerify(ctx, dir, res)
 	if err != nil {
-		return err
+		return "", err
 	}
 	cleanupStaged := true
 	defer func() {
@@ -46,13 +46,13 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 
 	backupPath := exe + ".prev"
 	if err := copyFileAtomic(exe, backupPath, 0o700); err != nil {
-		return fmt.Errorf("backup current binary: %w", err)
+		return "", fmt.Errorf("backup current binary: %w", err)
 	}
 
 	pPath, err := pendingPath()
 	if err != nil {
 		_ = os.Remove(backupPath)
-		return err
+		return "", err
 	}
 	pending := PendingUpdate{
 		ExpectedVersion: res.LatestVersion,
@@ -64,14 +64,14 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 	}
 	if err := savePendingUpdateAt(pPath, pending); err != nil {
 		_ = os.Remove(backupPath)
-		return fmt.Errorf("save pending update state: %w", err)
+		return "", fmt.Errorf("save pending update state: %w", err)
 	}
 
 	// Atomic POSIX rename replaces the binary cleanly even while running.
 	if err := os.Rename(stagedPath, exe); err != nil {
 		_ = os.Remove(pPath)
 		_ = os.Remove(backupPath)
-		return fmt.Errorf("replace binary: %w", err)
+		return "", fmt.Errorf("replace binary: %w", err)
 	}
 	cleanupStaged = false
 
@@ -79,13 +79,29 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 	// and ran this update from a different copy, keep the installed App Menu binary in sync.
 	syncInstalledAppMenuBinary(exe)
 
-	if err := relaunchBinary(exe); err != nil {
-		// Roll back immediately if the new process failed to start.
-		_ = os.Rename(backupPath, exe)
-		_ = os.Remove(pPath)
+	return exe, nil
+}
+
+// Restart spawns the updated binary at exePath, rolling back if launch fails.
+func Restart(exePath string) error {
+	if err := relaunchBinary(exePath); err != nil {
+		backupPath := exePath + ".prev"
+		_ = os.Rename(backupPath, exePath)
+		if pPath, perr := pendingPath(); perr == nil {
+			_ = os.Remove(pPath)
+		}
 		return fmt.Errorf("relaunch updated binary (rolled back): %w", err)
 	}
 	return nil
+}
+
+// ApplyAndRestart installs the update and immediately launches the new binary.
+func ApplyAndRestart(ctx context.Context, res CheckResult) error {
+	exe, err := Apply(ctx, res)
+	if err != nil {
+		return err
+	}
+	return Restart(exe)
 }
 
 func syncInstalledAppMenuBinary(updatedExe string) {

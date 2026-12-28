@@ -385,7 +385,8 @@ func checkWithClient(ctx context.Context, src ReleaseSource, currentVersion, goo
 	if cur == "" {
 		cur = version.Current()
 	}
-	avail := version.Compare(cur, rel.TagName) < 0
+	// Never offer to downgrade an untagged local "dev" build to an older release.
+	avail := !strings.EqualFold(cur, "dev") && version.Compare(cur, rel.TagName) < 0
 
 	return CheckResult{
 		CurrentVersion:  cur,

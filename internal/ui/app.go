@@ -64,48 +64,54 @@ type App struct {
 	loadErr             string
 	toastMsg            string
 
-	tab              activeTab
-	scrollList       widget.List
-	btnRefresh       widget.Clickable
-	btnExport        widget.Clickable
-	btnTabOver       widget.Clickable
-	btnTabGPUs       widget.Clickable
-	btnTabIOMMU      widget.Clickable
-	btnTabVMs        widget.Clickable
-	btnTabSettings   widget.Clickable
-	btnIOMMUOn       widget.Clickable
-	btnIOMMUOff      widget.Clickable
-	btnIOMMUConfirm  widget.Clickable
-	btnIOMMUCancel   widget.Clickable
-	gpuSwitchBtns    []widget.Clickable
-	btnGPUConfirm    widget.Clickable
-	btnGPUCancel     widget.Clickable
-	selectedVM       int
-	vmRowClicks      []widget.Clickable
-	vmExpandAnim     []float32
-	vmLastAnim       time.Time
-	vmPCIBtns        []widget.Clickable
-	vmPCIBusy        bool
-	vmPCIBusyGPU     int
-	vmPCIMsg         string
-	vmPCIErr         bool
-	persistStatus    persist.Status
-	persistBusy      bool
-	persistMsg       string
-	persistErr       bool
-	btnAppMenu       widget.Clickable
-	btnAutostart     widget.Clickable
-	updateCfg        updater.Config
-	updateChecking   bool
-	updateApplying   bool
-	updateResult     *updater.CheckResult
-	updateMsg        string
-	updateErr        bool
-	startupToast     string
-	btnCheckUpdate   widget.Clickable
-	btnInstallUpdate widget.Clickable
-	btnDismissUpdate widget.Clickable
-	btnAutoUpdate    widget.Clickable
+	tab                activeTab
+	scrollList         widget.List
+	btnRefresh         widget.Clickable
+	btnExport          widget.Clickable
+	btnTabOver         widget.Clickable
+	btnTabGPUs         widget.Clickable
+	btnTabIOMMU        widget.Clickable
+	btnTabVMs          widget.Clickable
+	btnTabSettings     widget.Clickable
+	btnIOMMUOn         widget.Clickable
+	btnIOMMUOff        widget.Clickable
+	btnIOMMUConfirm    widget.Clickable
+	btnIOMMUCancel     widget.Clickable
+	gpuSwitchBtns      []widget.Clickable
+	btnGPUConfirm      widget.Clickable
+	btnGPUCancel       widget.Clickable
+	selectedVM         int
+	vmRowClicks        []widget.Clickable
+	vmExpandAnim       []float32
+	vmLastAnim         time.Time
+	vmPCIBtns          []widget.Clickable
+	vmPCIBusy          bool
+	vmPCIBusyGPU       int
+	vmPCIMsg           string
+	vmPCIErr           bool
+	persistStatus      persist.Status
+	persistBusy        bool
+	persistMsg         string
+	persistErr         bool
+	btnAppMenu         widget.Clickable
+	btnAutostart       widget.Clickable
+	updateCfg          updater.Config
+	updateChecking     bool
+	updateApplying     bool
+	updateResult       *updater.CheckResult
+	updateMsg          string
+	updateErr          bool
+	startupToast       string
+	updateRestartModal bool
+	updateRestartExe   string
+	updateRestartVer   string
+	updateRestartSHA   string
+	btnCheckUpdate     widget.Clickable
+	btnInstallUpdate   widget.Clickable
+	btnDismissUpdate   widget.Clickable
+	btnAutoUpdate      widget.Clickable
+	btnRestartNow      widget.Clickable
+	btnRestartLater    widget.Clickable
 }
 
 // NewApp creates the native Gio application controller.
@@ -590,6 +596,14 @@ func (a *App) handleClicks(gtx layout.Context) {
 	if a.btnAutoUpdate.Clicked(gtx) {
 		a.toggleAutoUpdate()
 	}
+	if a.btnRestartNow.Clicked(gtx) {
+		a.restartToUpdatedBinary()
+	}
+	if a.btnRestartLater.Clicked(gtx) {
+		a.mu.Lock()
+		a.updateRestartModal = false
+		a.mu.Unlock()
+	}
 
 	a.mu.RLock()
 	vmTotal := 0
@@ -776,29 +790,100 @@ func (a *App) layout(gtx layout.Context) layout.Dimensions {
 	exporting := a.exporting
 	loadErr := a.loadErr
 	toast := a.toastMsg
+	showRestartModal := a.updateRestartModal
+	restartVer := a.updateRestartVer
+	restartSHA := a.updateRestartSHA
 	a.mu.RUnlock()
 
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutHeader(gtx, rep, loading, exporting, toast)
-		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutTabs(gtx, rep)
-		}),
-		layout.Rigid(divider),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			if loading && rep == nil {
-				return a.layoutCenterMessage(gtx, "Scanning GPUs, MUX topology, IOMMU groups, and hypervisors...", Palette.TextMuted)
-			}
-			if loadErr != "" && rep == nil {
-				return a.layoutCenterMessage(gtx, "Audit failed: "+loadErr, Palette.StatusRed)
-			}
-			if rep == nil {
-				return layout.Dimensions{}
-			}
-			return a.layoutBody(gtx, rep)
+	mainContent := func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.layoutHeader(gtx, rep, loading, exporting, toast)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.layoutTabs(gtx, rep)
+			}),
+			layout.Rigid(divider),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				if loading && rep == nil {
+					return a.layoutCenterMessage(gtx, "Scanning GPUs, MUX topology, IOMMU groups, and hypervisors...", Palette.TextMuted)
+				}
+				if loadErr != "" && rep == nil {
+					return a.layoutCenterMessage(gtx, "Audit failed: "+loadErr, Palette.StatusRed)
+				}
+				if rep == nil {
+					return layout.Dimensions{}
+				}
+				return a.layoutBody(gtx, rep)
+			}),
+		)
+	}
+
+	if !showRestartModal {
+		return mainContent(gtx)
+	}
+
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(mainContent),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			fillBackground(gtx, color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 0xB8})
+			return a.layoutRestartModal(gtx, restartVer, restartSHA)
 		}),
 	)
+}
+
+func (a *App) layoutRestartModal(gtx layout.Context, ver, sha string) layout.Dimensions {
+	shortSHA := sha
+	if len(shortSHA) > 16 {
+		shortSHA = shortSHA[:16] + "..."
+	}
+	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		maxW := gtx.Dp(unit.Dp(480))
+		if gtx.Constraints.Max.X > maxW {
+			gtx.Constraints.Max.X = maxW
+		}
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		gtx.Constraints.Min.Y = 0
+		return panel(gtx, layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(20), Left: unit.Dp(22), Right: unit.Dp(22)}, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return iconBox(gtx, assets.IconAppLogo, unit.Dp(28))
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							l := material.Body1(a.theme, "Update Installed. Restart IOMux?")
+							l.TextSize = unit.Sp(15)
+							l.Font.Weight = font.SemiBold
+							l.Color = Palette.TextPrimary
+							return l.Layout(gtx)
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					body := fmt.Sprintf("IOMux %s has been downloaded and verified (SHA256 %s). Restart now to switch to the updated version, or choose Restart Later if you are in the middle of something.", ver, shortSHA)
+					l := material.Body2(a.theme, body)
+					l.TextSize = unit.Sp(12)
+					l.Color = Palette.TextBody
+					return l.Layout(gtx)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(18)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return flatButton(gtx, a.theme, &a.btnRestartLater, "Restart Later", false)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return flatButton(gtx, a.theme, &a.btnRestartNow, "Restart Now", true)
+						}),
+					)
+				}),
+			)
+		})
+	})
 }
 
 func formatHostSubtitle(rep *model.SystemReport) string {
@@ -2968,10 +3053,10 @@ func (a *App) installPendingUpdate() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		err := updater.ApplyAndRestart(ctx, res)
+		exePath, err := updater.Apply(ctx, res)
+		a.mu.Lock()
+		a.updateApplying = false
 		if err != nil {
-			a.mu.Lock()
-			a.updateApplying = false
 			a.updateMsg = "Update failed: " + err.Error()
 			a.updateErr = true
 			a.mu.Unlock()
@@ -2980,9 +3065,43 @@ func (a *App) installPendingUpdate() {
 			}
 			return
 		}
-		// New verified binary has been spawned; exit cleanly so it takes over.
-		os.Exit(0)
+		a.updateRestartExe = exePath
+		a.updateRestartVer = res.LatestVersion
+		a.updateRestartSHA = res.ExpectedSHA256
+		a.updateRestartModal = true
+		a.updateMsg = fmt.Sprintf("Installed %s (SHA256 verified). Restart IOMux when ready.", res.LatestVersion)
+		a.updateErr = false
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
 	}()
+}
+
+func (a *App) restartToUpdatedBinary() {
+	a.mu.Lock()
+	exePath := a.updateRestartExe
+	if exePath == "" {
+		a.updateRestartModal = false
+		a.mu.Unlock()
+		return
+	}
+	a.updateRestartModal = false
+	a.mu.Unlock()
+
+	if err := updater.Restart(exePath); err != nil {
+		a.mu.Lock()
+		a.updateMsg = "Restart failed: " + err.Error()
+		a.updateErr = true
+		a.updateRestartExe = ""
+		a.updateRestartVer = ""
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+		return
+	}
+	os.Exit(0)
 }
 
 func (a *App) toggleAutoUpdate() {
@@ -3023,6 +3142,8 @@ func (a *App) settingsSections(rep *model.SystemReport) []layout.Widget {
 	updRes := a.updateResult
 	updMsg := a.updateMsg
 	updErr := a.updateErr
+	updRestartExe := a.updateRestartExe
+	updRestartVer := a.updateRestartVer
 	a.mu.RUnlock()
 
 	var items []layout.Widget
@@ -3107,13 +3228,33 @@ func (a *App) settingsSections(rep *model.SystemReport) []layout.Widget {
 				}),
 			}
 
-			if updRes != nil && updRes.UpdateAvailable && !updApplying {
+			if updRestartExe != "" {
+				rows = append(rows,
+					layout.Rigid(divider),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									l := material.Body2(a.theme, fmt.Sprintf("IOMux %s is installed and ready. Restart whenever you are ready to switch.", updRestartVer))
+									l.TextSize = unit.Sp(11.5)
+									l.Color = Palette.StatusGreen
+									return l.Layout(gtx)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return flatButton(gtx, a.theme, &a.btnRestartNow, "Restart Now", true)
+								}),
+							)
+						})
+					}),
+				)
+			} else if updRes != nil && updRes.UpdateAvailable && !updApplying {
 				fp := updRes.ExpectedSHA256
 				if len(fp) > 16 {
 					fp = fp[:16] + "..."
 				}
 				sizeMB := float64(updRes.BinaryAsset.Size) / (1024 * 1024)
-				detail := fmt.Sprintf("Ready to install %s (%s · %.1f MiB · SHA256 %s via %s). App will restart and verify its fingerprint.",
+				detail := fmt.Sprintf("Ready to install %s (%s · %.1f MiB · SHA256 %s via %s). You will be asked before restarting.",
 					updRes.LatestVersion, updRes.BinaryAsset.Name, sizeMB, fp, updRes.DigestSource)
 				rows = append(rows,
 					layout.Rigid(divider),
@@ -3128,7 +3269,7 @@ func (a *App) settingsSections(rep *model.SystemReport) []layout.Widget {
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return flatButton(gtx, a.theme, &a.btnInstallUpdate, "Install & Restart", true)
+									return flatButton(gtx, a.theme, &a.btnInstallUpdate, "Download & Install", true)
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
