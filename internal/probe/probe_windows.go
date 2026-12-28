@@ -228,6 +228,21 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 	}
 
 	analyzer.Analyze(report)
+
+	// WSL 2 GPU paravirtualization is only attached when the host actually supports it.
+	for i := range report.Type1VMs {
+		vm := &report.Type1VMs[i]
+		if vm.HypervisorID != "wsl2" {
+			continue
+		}
+		if report.WSL.GPUReady {
+			vm.GPUAttached = true
+			vm.GPUAttachmentMode = "GPU-PV (/dev/dxg)"
+		} else {
+			vm.GPUAttached = false
+			vm.GPUAttachmentMode = "None (GPU-PV unavailable)"
+		}
+	}
 	return report, nil
 }
 

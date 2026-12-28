@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -134,6 +135,10 @@ func (a *App) triggerAudit() {
 	a.mu.Lock()
 	a.loading = true
 	a.loadErr = ""
+	a.pendingSwitchGPU = -1
+	a.pendingSwitchWarn = ""
+	a.pendingIOMMU = false
+	a.pendingIOMMUPreview = ""
 	a.mu.Unlock()
 	if a.window != nil {
 		a.window.Invalidate()
@@ -195,7 +200,7 @@ func (a *App) exportSnapshot() {
 			a.setToast("Save failed: " + err.Error())
 			return
 		}
-		a.setToast("Saved " + filepath.Base(targetPath))
+		a.setToast("Saved " + displaySavedPath(targetPath))
 	}()
 }
 
@@ -277,8 +282,55 @@ func (a *App) applyIOMMUChange(enable bool) {
 	}()
 }
 
+func displaySavedPath(path string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		cleanPath := filepath.Clean(path)
+		if strings.HasPrefix(cleanPath, cleanHome+string(filepath.Separator)) {
+			return "~" + cleanPath[len(cleanHome):]
+		}
+	}
+	return path
+}
+
+func hasNonVFIOCompanion(gpu model.GPUDevice) bool {
+	for _, c := range gpu.CompanionDevices {
+		open := strings.LastIndexByte(c, '(')
+		closeIdx := strings.LastIndexByte(c, ')')
+		if open >= 0 && closeIdx > open {
+			drv := strings.TrimSpace(c[open+1 : closeIdx])
+			if drv != "" && drv != "vfio-pci" && drv != "vfio_pci" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func desiredGPUSwitchToVFIO(gpu model.GPUDevice) bool {
 	return !gpu.VFIOBootStaged
+}
+
+// identicalGPUPeers returns the PCI addresses of other GPUs that share the same
+// vendor and device ID as GPUs[idx].
+func identicalGPUPeers(gpus []model.GPUDevice, idx int) []string {
+	if idx < 0 || idx >= len(gpus) {
+		return nil
+	}
+	self := gpus[idx]
+	if self.VendorID == "" || self.DeviceID == "" {
+		return nil
+	}
+	var out []string
+	for j, g := range gpus {
+		if j == idx {
+			continue
+		}
+		if strings.EqualFold(g.VendorID, self.VendorID) && strings.EqualFold(g.DeviceID, self.DeviceID) {
+			out = append(out, g.LocationPath)
+		}
+	}
+	return out
 }
 
 func (a *App) requestGPUSwitch(idx int) {
@@ -356,6 +408,19 @@ func (a *App) requestGPUSwitch(idx int) {
 				gpu.IOMMUGroup, strings.Join(gpu.IOMMUGroupPeers, ", "),
 			))
 		}
+	}
+	if toVFIO {
+		if peers := identicalGPUPeers(rep.GPUs, idx); len(peers) > 0 {
+			notices = append(notices, fmt.Sprintf(
+				"Warning: vfio-pci.ids matches by device ID, so identical GPU(s) %s will also be bound to VFIO on reboot.",
+				strings.Join(peers, ", "),
+			))
+		}
+	} else if gpu.AssignedVM != "" {
+		notices = append(notices, fmt.Sprintf(
+			"Warning: this GPU is still attached to VM %s. Detach it there first, or starting that VM after reboot may fail or freeze the desktop.",
+			strings.ReplaceAll(gpu.AssignedVM, "-", " "),
+		))
 	}
 	notices = append(notices, preview)
 
@@ -1039,6 +1104,8 @@ func (a *App) layoutDisplayMuxCard(gtx layout.Context, m model.DisplayMuxInfo) l
 	portsVal := "None Wired"
 	if len(m.DGPUWiredPorts) > 0 {
 		portsVal = strings.Join(m.DGPUWiredPorts, ", ")
+	} else if m.DGPUOnVFIO {
+		portsVal = "Unavailable (on VFIO)"
 	} else if !m.IsLaptop {
 		portsVal = "Standard GPU Outputs"
 	}
@@ -1639,6 +1706,13 @@ func (a *App) layoutGPUCard(gtx layout.Context, g model.GPUDevice) layout.Dimens
 	switch {
 	case g.VendorID == "":
 		badgeTxt = "Virtual Adapter"
+	case g.KernelDriver == "vfio-pci" || g.KernelDriver == "vfio_pci":
+		badgeTxt = "VFIO Passthrough"
+		if g.AssignedVM != "" {
+			badgeTxt = "VFIO · " + strings.ReplaceAll(g.AssignedVM, "-", " ")
+		}
+		badgeFg = Palette.StatusGreen
+		badgeBorder = withAlpha(Palette.StatusGreen, 0x55)
 	case g.IsDiscrete && !g.IsPrimaryDisplay:
 		badgeTxt = "Discrete · Passthrough Candidate"
 		badgeFg = Palette.StatusGreen
@@ -2594,6 +2668,19 @@ func (a *App) layoutVMInlineDetails(gtx layout.Context, rep *model.SystemReport,
 								rowItems = append(rowItems,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										return pillBadge(gtx, a.theme, "In Use by "+strings.ReplaceAll(otherVM, "-", " "), Palette.StatusAmber, rgb(0x22, 0x1A, 0x0B), rgb(0x52, 0x3E, 0x12))
+									}),
+								)
+							case isVFIO && hasNonVFIOCompanion(gpu):
+								rowItems = append(rowItems,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, "Companion device still on host driver")
+										l.TextSize = unit.Sp(10.5)
+										l.Color = Palette.StatusAmber
+										return l.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return pillBadge(gtx, a.theme, "Partial VFIO", Palette.StatusAmber, rgb(0x22, 0x1A, 0x0B), rgb(0x52, 0x3E, 0x12))
 									}),
 								)
 							case isVFIO:
