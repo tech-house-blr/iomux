@@ -223,18 +223,32 @@ func SelectAssets(rel Release, goos, goarch string) (bin Asset, checksum *Asset,
 		}
 	}
 
-	// 2. Priority 1: exact canonical asset name for this OS
-	exactName := "iomux-gui"
-	if goos == "windows" {
-		exactName = "iomux-gui.exe"
-	}
-	for _, a := range rel.Assets {
-		if strings.EqualFold(a.Name, exactName) {
-			return a, checksum, nil
+	// 2. Priority 1: exact canonical asset name for amd64 (our default release arch)
+	if goarch == "amd64" {
+		exactName := "iomux-gui"
+		if goos == "windows" {
+			exactName = "iomux-gui.exe"
+		}
+		for _, a := range rel.Assets {
+			if strings.EqualFold(a.Name, exactName) {
+				return a, checksum, nil
+			}
 		}
 	}
 
-	// 3. Priority 2: flexible OS/arch pattern match (e.g. iomux-gui-linux-amd64, iomux_windows_amd64.exe)
+	// 3. Priority 2: flexible OS/arch pattern match (e.g. iomux-gui-linux-amd64, iomux_linux_arm64)
+	matchesArch := func(low string) bool {
+		if strings.Contains(low, goarch) {
+			return true
+		}
+		if goarch == "amd64" && strings.Contains(low, "x86_64") {
+			return true
+		}
+		if goarch == "arm64" && strings.Contains(low, "aarch64") {
+			return true
+		}
+		return false
+	}
 	bestScore := 0
 	var best Asset
 	for _, a := range rel.Assets {
@@ -248,6 +262,11 @@ func SelectAssets(rel Release, goos, goarch string) (bin Asset, checksum *Asset,
 		if goos != "windows" && strings.HasSuffix(low, ".exe") {
 			continue
 		}
+		// On non-amd64 architectures, require an explicit arch match so we never
+		// download an amd64 binary onto an ARM64 host.
+		if goarch != "amd64" && !matchesArch(low) {
+			continue
+		}
 		score := 0
 		if strings.Contains(low, "iomux") {
 			score += 2
@@ -255,7 +274,7 @@ func SelectAssets(rel Release, goos, goarch string) (bin Asset, checksum *Asset,
 		if strings.Contains(low, goos) {
 			score += 3
 		}
-		if strings.Contains(low, goarch) || (goarch == "amd64" && strings.Contains(low, "x86_64")) {
+		if matchesArch(low) {
 			score += 2
 		}
 		if score > bestScore {
@@ -415,10 +434,10 @@ func FileSHA256(path string) (string, error) {
 // file, verifies its SHA-256 against res.ExpectedSHA256, checks executable
 // magic bytes, and optionally runs `--self-test` before returning the staged path.
 func DownloadAndVerify(ctx context.Context, targetDir string, res CheckResult) (string, string, error) {
-	return downloadAndVerifyWithClient(ctx, targetDir, res, runtime.GOOS, newSecureHTTPClient(2*time.Minute, false), false, true)
+	return downloadAndVerifyWithClient(ctx, targetDir, res, runtime.GOOS, runtime.GOARCH, newSecureHTTPClient(2*time.Minute, false), false, true)
 }
 
-func downloadAndVerifyWithClient(ctx context.Context, targetDir string, res CheckResult, goos string, client *http.Client, allowCustomHost bool, runSelfTest bool) (string, string, error) {
+func downloadAndVerifyWithClient(ctx context.Context, targetDir string, res CheckResult, goos, goarch string, client *http.Client, allowCustomHost bool, runSelfTest bool) (string, string, error) {
 	expected := strings.ToLower(strings.TrimSpace(res.ExpectedSHA256))
 	if !hexSHA256Re.MatchString(expected) {
 		return "", "", fmt.Errorf("invalid expected SHA-256 fingerprint")
@@ -443,6 +462,9 @@ func downloadAndVerifyWithClient(ctx context.Context, targetDir string, res Chec
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", "", fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBinaryBytes {
+		return "", "", fmt.Errorf("release binary size (%d bytes) exceeds %d byte safety limit", resp.ContentLength, maxBinaryBytes)
 	}
 
 	tmp, err := os.CreateTemp(targetDir, ".iomux-update-*.tmp")
@@ -482,7 +504,7 @@ func downloadAndVerifyWithClient(ctx context.Context, targetDir string, res Chec
 		return "", "", fmt.Errorf("SHA-256 fingerprint mismatch: got %s, expected %s", shortHash(actual), shortHash(expected))
 	}
 
-	if err := verifyExecutableMagic(stagedPath, goos); err != nil {
+	if err := verifyExecutableMagic(stagedPath, goos, goarch); err != nil {
 		return "", "", err
 	}
 	if goos != "windows" {
@@ -501,20 +523,33 @@ func downloadAndVerifyWithClient(ctx context.Context, targetDir string, res Chec
 	return stagedPath, actual, nil
 }
 
-func verifyExecutableMagic(path, goos string) error {
+func verifyExecutableMagic(path, goos, goarch string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(f, hdr); err != nil {
+	hdr := make([]byte, 20)
+	n, err := io.ReadFull(f, hdr)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("downloaded binary is truncated")
+	}
+	if n < 4 {
 		return fmt.Errorf("downloaded binary is truncated")
 	}
 	switch goos {
 	case "linux":
-		if !bytes.Equal(hdr, []byte{0x7f, 'E', 'L', 'F'}) {
+		if !bytes.Equal(hdr[:4], []byte{0x7f, 'E', 'L', 'F'}) {
 			return fmt.Errorf("downloaded file is not a valid Linux ELF executable")
+		}
+		if n >= 20 {
+			// ELF e_machine (little-endian at offset 18..19): 0x3e = EM_X86_64, 0xb7 = EM_AARCH64
+			if goarch == "amd64" && (hdr[18] != 0x3e || hdr[19] != 0x00) {
+				return fmt.Errorf("downloaded ELF binary is not amd64")
+			}
+			if goarch == "arm64" && (hdr[18] != 0xb7 || hdr[19] != 0x00) {
+				return fmt.Errorf("downloaded ELF binary is not arm64")
+			}
 		}
 	case "windows":
 		if hdr[0] != 'M' || hdr[1] != 'Z' {
@@ -737,8 +772,9 @@ func verifyOrRollback(pPath, nPath, currentExe, currentVer string, allowRelaunch
 	pending, err := loadPendingUpdateAt(pPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			// Best-effort cleanup of any leftover .prev backup from a previous Windows update
+			// Best-effort cleanup of any leftover .prev or .failed backups from a previous update
 			_ = os.Remove(currentExe + ".prev")
+			_ = os.Remove(currentExe + ".failed")
 			// Surface any one-shot rollback notice written right before relaunching the restored binary
 			if nPath != "" {
 				if raw, rerr := os.ReadFile(nPath); rerr == nil {
@@ -753,6 +789,12 @@ func verifyOrRollback(pPath, nPath, currentExe, currentVer string, allowRelaunch
 			return StartupVerifyResult{}
 		}
 		_ = os.Remove(pPath)
+		return StartupVerifyResult{}
+	}
+
+	// If the user launched a completely different copy of IOMux while an update
+	// is pending for TargetPath, do not false-rollback the other copy.
+	if pending.TargetPath != "" && !sameTargetPath(currentExe, pending.TargetPath) {
 		return StartupVerifyResult{}
 	}
 
@@ -807,6 +849,20 @@ func removeWithRetry(path string, attempts int, delay time.Duration) {
 		}
 		time.Sleep(delay)
 	}
+}
+
+func sameTargetPath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	if sa, err := os.Stat(ca); err == nil {
+		if sb, err := os.Stat(cb); err == nil {
+			return os.SameFile(sa, sb)
+		}
+	}
+	return false
 }
 
 func restoreBackup(backupPath, targetPath string) error {

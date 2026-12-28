@@ -73,10 +73,17 @@ jobs:
               "bin/SHA256SUMS-${GITHUB_REF_NAME}.txt" \
               --clobber
           else
+            NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${GITHUB_REF_NAME}" -q .body | awk '
+                /^## New Contributors/ { skip=1; next }
+                /^## / { skip=0 }
+                /^\*\*Full Changelog\*\*:/ { next }
+                !skip { print }
+              ' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')"
             gh release create "${GITHUB_REF_NAME}" \
               bin/iomux-gui \
               bin/iomux-gui.exe \
               "bin/SHA256SUMS-${GITHUB_REF_NAME}.txt" \
-              --title "IOMux ${GITHUB_REF_NAME}" \
-              --generate-notes
+              --title "${GITHUB_REF_NAME}" \
+              --notes "${NOTES}"
           fi

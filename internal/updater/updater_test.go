@@ -31,12 +31,17 @@ func TestSelectAssetsFlexible(t *testing.T) {
 	if err != nil || win.Name != "iomux-gui.exe" {
 		t.Fatalf("unexpected Windows asset selection: bin=%+v err=%v", win, err)
 	}
+	// Un-suffixed amd64 asset must NOT match arm64 hosts
+	if _, _, err := SelectAssets(rel, "linux", "arm64"); err == nil {
+		t.Fatalf("expected error for linux/arm64 when only un-suffixed amd64 binary exists")
+	}
 
 	// Renamed OS/arch layout should still resolve without breaking OTA
 	renamed := Release{
 		TagName: "v2.0.0",
 		Assets: []Asset{
 			{Name: "iomux-linux-amd64", DownloadURL: "https://github.com/tech-house-blr/iomux/releases/download/v2.0.0/iomux-linux-amd64"},
+			{Name: "iomux-linux-arm64", DownloadURL: "https://github.com/tech-house-blr/iomux/releases/download/v2.0.0/iomux-linux-arm64"},
 			{Name: "iomux-windows-amd64.exe", DownloadURL: "https://github.com/tech-house-blr/iomux/releases/download/v2.0.0/iomux-windows-amd64.exe"},
 			{Name: "checksums.txt", DownloadURL: "https://github.com/tech-house-blr/iomux/releases/download/v2.0.0/checksums.txt"},
 		},
@@ -44,6 +49,10 @@ func TestSelectAssetsFlexible(t *testing.T) {
 	lin2, sum2, err := SelectAssets(renamed, "linux", "amd64")
 	if err != nil || lin2.Name != "iomux-linux-amd64" || sum2 == nil || sum2.Name != "checksums.txt" {
 		t.Fatalf("expected flexible rename match: bin=%+v sum=%+v err=%v", lin2, sum2, err)
+	}
+	armBin, _, err := SelectAssets(renamed, "linux", "arm64")
+	if err != nil || armBin.Name != "iomux-linux-arm64" {
+		t.Fatalf("expected arm64 asset match: bin=%+v err=%v", armBin, err)
 	}
 }
 
@@ -76,7 +85,11 @@ func TestIsAllowedDownloadURL(t *testing.T) {
 }
 
 func TestCheckDownloadAndVerifyEndToEnd(t *testing.T) {
-	fakeELF := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("fake-iomux-payload")...)
+	// Valid minimal 20-byte ELF header with e_machine = EM_X86_64 (0x3e, 0x00 at offset 18..19)
+	fakeELF := make([]byte, 24)
+	copy(fakeELF[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	fakeELF[18] = 0x3e
+	fakeELF[19] = 0x00
 	sumBytes := sha256.Sum256(fakeELF)
 	goodHash := hex.EncodeToString(sumBytes[:])
 
@@ -121,7 +134,7 @@ func TestCheckDownloadAndVerifyEndToEnd(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	staged, actual, err := downloadAndVerifyWithClient(context.Background(), tmpDir, res, "linux", srv.Client(), true, false)
+	staged, actual, err := downloadAndVerifyWithClient(context.Background(), tmpDir, res, "linux", "amd64", srv.Client(), true, false)
 	if err != nil {
 		t.Fatalf("downloadAndVerifyWithClient failed: %v", err)
 	}
@@ -135,7 +148,7 @@ func TestCheckDownloadAndVerifyEndToEnd(t *testing.T) {
 	// Tampered expected hash must fail and clean up staged file
 	badRes := res
 	badRes.ExpectedSHA256 = strings.Repeat("0", 64)
-	if _, _, err := downloadAndVerifyWithClient(context.Background(), tmpDir, badRes, "linux", srv.Client(), true, false); err == nil {
+	if _, _, err := downloadAndVerifyWithClient(context.Background(), tmpDir, badRes, "linux", "amd64", srv.Client(), true, false); err == nil {
 		t.Fatalf("expected fingerprint mismatch error")
 	}
 }
@@ -188,7 +201,28 @@ func TestStartupVerifyAndAutoRollback(t *testing.T) {
 		t.Fatalf("expected previous binary restored, got %q (err=%v)", string(restored), err)
 	}
 
-	// 3. One-shot rollback notice is surfaced on the restored binary's startup and then cleared
+	// 3. Launching a different copy of IOMux does NOT trigger false rollback of TargetPath
+	otherExe := filepath.Join(dir, "other-copy")
+	_ = os.WriteFile(otherExe, []byte("other-copy-bytes"), 0o700)
+	_ = os.WriteFile(exePath, newBytes, 0o700)
+	_ = os.WriteFile(bakPath, oldBytes, 0o700)
+	_ = savePendingUpdateAt(pendPath, PendingUpdate{
+		ExpectedVersion: "v1.2.0",
+		ExpectedSHA256:  newHash,
+		PreviousVersion: "v1.1.1",
+		TargetPath:      exePath,
+		BackupPath:      bakPath,
+	})
+	otherRes := verifyOrRollback(pendPath, notPath, otherExe, "v1.1.1", false)
+	if otherRes.Status != "" {
+		t.Fatalf("expected unrelated binary path to ignore pending update, got %+v", otherRes)
+	}
+	if _, err := os.Stat(pendPath); err != nil {
+		t.Fatalf("expected pending manifest preserved for TargetPath, got %v", err)
+	}
+	_ = os.Remove(pendPath)
+
+	// 4. One-shot rollback notice is surfaced on the restored binary's startup and then cleared
 	noticeData, _ := json.Marshal(StartupVerifyResult{Status: "rolled_back", Message: "Restored v1.1.1"})
 	_ = writePrivateJSONAtomic(notPath, noticeData)
 	nr := verifyOrRollback(pendPath, notPath, exePath, "v1.1.1", false)

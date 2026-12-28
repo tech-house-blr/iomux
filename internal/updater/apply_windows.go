@@ -61,7 +61,7 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 		_ = os.Remove(pPath)
 		return fmt.Errorf("move current binary aside: %w", err)
 	}
-	if err := os.Rename(stagedPath, exe); err != nil {
+	if err := renameWithRetry(stagedPath, exe, 5, 120*time.Millisecond); err != nil {
 		_ = os.Rename(backupPath, exe)
 		_ = os.Remove(pPath)
 		return fmt.Errorf("install updated binary: %w", err)
@@ -84,4 +84,17 @@ func relaunchBinary(exe string) error {
 
 func configureHiddenCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+}
+
+func renameWithRetry(oldPath, newPath string, attempts int, delay time.Duration) error {
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if err := os.Rename(oldPath, newPath); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(delay)
+	}
+	return lastErr
 }

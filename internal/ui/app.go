@@ -2930,18 +2930,21 @@ func (a *App) checkForUpdates(silent bool) {
 		}
 		resCopy := res
 		a.updateResult = &resCopy
+		var silentToast string
 		if res.UpdateAvailable {
 			a.updateMsg = fmt.Sprintf("Version %s is available (%s verified).", res.LatestVersion, res.DigestSource)
 			a.updateErr = false
 			if silent {
-				a.toastMsg = fmt.Sprintf("Update %s available in Settings", res.LatestVersion)
+				silentToast = fmt.Sprintf("Update %s available in Settings", res.LatestVersion)
 			}
 		} else if !silent {
 			a.updateMsg = fmt.Sprintf("IOMux %s is up to date (latest release: %s).", res.CurrentVersion, res.LatestVersion)
 			a.updateErr = false
 		}
 		a.mu.Unlock()
-		if a.window != nil {
+		if silentToast != "" {
+			a.setToast(silentToast)
+		} else if a.window != nil {
 			a.window.Invalidate()
 		}
 	}()
