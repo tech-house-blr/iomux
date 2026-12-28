@@ -35,17 +35,23 @@ func PreviewIOMMU(bootManager, configPath, cpuVendor string, enable bool) (strin
 	}
 	flags := strings.Join(RequiredIOMMUFlags(cpuVendor), " ")
 	action := fmt.Sprintf("add '%s' to %s", flags, target)
+	note := "timestamped backup created"
 	if !enable {
-		action = fmt.Sprintf("remove IOMMU flags from %s", target)
+		if isHostIOMMUDefaultOn(cpuVendor) {
+			action = fmt.Sprintf("remove explicit IOMMU boot flags from %s", target)
+			note = "IOMMU stays active by kernel default; timestamped backup created"
+		} else {
+			action = fmt.Sprintf("remove IOMMU flags from %s", target)
+		}
 	}
 	if regenCmd != "" {
 		tool := filepath.Base(regenCmd)
 		if len(regenArgs) > 0 {
 			tool += " " + strings.Join(regenArgs, " ")
 		}
-		return fmt.Sprintf("Planned boot change: %s (timestamped backup created) and run %s.", action, tool), nil
+		return fmt.Sprintf("Planned boot change: %s (%s) and run %s.", action, note, tool), nil
 	}
-	return fmt.Sprintf("Planned boot change: %s (timestamped backup created).", action), nil
+	return fmt.Sprintf("Planned boot change: %s (%s).", action, note), nil
 }
 
 // ApplyIOMMU enables or disables IOMMU kernel parameters in the detected Linux
@@ -100,6 +106,13 @@ func ApplyIOMMU(ctx context.Context, bootManager, configPath, cpuVendor string, 
 	backupPath := fmt.Sprintf("%s.iomux.bak.%s", target, time.Now().Format("20060102-150405"))
 	if err := commitPrivilegedConfig(ctx, stagedPath, target, backupPath, regenCmd, regenArgs); err != nil {
 		return "", err
+	}
+
+	if !enable && isHostIOMMUDefaultOn(cpuVendor) {
+		if regenCmd != "" {
+			return fmt.Sprintf("Removed explicit IOMMU boot flags from %s and ran %s. Reboot to return to kernel default IOMMU mode.", target, filepath.Base(regenCmd)), nil
+		}
+		return fmt.Sprintf("Removed explicit IOMMU boot flags from %s. Reboot to return to kernel default IOMMU mode.", target), nil
 	}
 
 	action := "Enabled"
@@ -247,7 +260,48 @@ func updateCmdlineTokens(raw, cpuVendor string, enable bool) string {
 	return strings.Join(kept, " ")
 }
 
-var limineDefaultRe = regexp.MustCompile(`^(\s*KERNEL_CMDLINE\[default\]\s*\+?=)"([^"]*)"(.*)$`)
+// isHostIOMMUDefaultOn reports whether the running kernel enables IOMMU by
+// default when no explicit intel_iommu/amd_iommu/iommu boot flags are set.
+func isHostIOMMUDefaultOn(cpuVendor string) bool {
+	if groups, err := os.ReadDir("/sys/kernel/iommu_groups"); err == nil && len(groups) > 0 {
+		if rawCmd, err := readBoundedConfig("/proc/cmdline", 64*1024); err == nil {
+			hasFlag := false
+			for _, tok := range strings.Fields(string(rawCmd)) {
+				low := strings.ToLower(tok)
+				if strings.HasPrefix(low, "intel_iommu=") || strings.HasPrefix(low, "amd_iommu=") || strings.HasPrefix(low, "iommu=") {
+					hasFlag = true
+					break
+				}
+			}
+			if !hasFlag {
+				return true
+			}
+		}
+	}
+
+	kverBytes, _ := readBoundedConfig("/proc/sys/kernel/osrelease", 1024)
+	kver := strings.TrimSpace(string(kverBytes))
+	if kver != "" {
+		for _, p := range []string{"/boot/config-" + kver, "/usr/lib/modules/" + kver + "/config"} {
+			if cfg, err := readBoundedConfig(p, 512*1024); err == nil {
+				text := string(cfg)
+				if cpuVendor == "GenuineIntel" {
+					return strings.Contains(text, "\nCONFIG_INTEL_IOMMU_DEFAULT_ON=y\n") || strings.HasPrefix(text, "CONFIG_INTEL_IOMMU_DEFAULT_ON=y\n")
+				}
+				if cpuVendor == "AuthenticAMD" {
+					return strings.Contains(text, "\nCONFIG_AMD_IOMMU=y\n") || strings.HasPrefix(text, "CONFIG_AMD_IOMMU=y\n")
+				}
+			}
+		}
+	}
+
+	return cpuVendor == "AuthenticAMD"
+}
+
+var (
+	limineDefaultDQRe = regexp.MustCompile(`^(\s*KERNEL_CMDLINE\[\s*(?:"default"|'default'|default)\s*\]\s*\+?=\s*)"([^"]*)"(.*)$`)
+	limineDefaultSQRe = regexp.MustCompile(`^(\s*KERNEL_CMDLINE\[\s*(?:"default"|'default'|default)\s*\]\s*\+?=\s*)'([^']*)'(.*)$`)
+)
 
 func transformBootConfig(target, existing string, fn func(string) string) (string, error) {
 	switch target {
@@ -255,7 +309,7 @@ func transformBootConfig(target, existing string, fn func(string) string) (strin
 		curCmdline, _ := os.ReadFile("/proc/cmdline")
 		return transformLimineConfig(existing, strings.TrimSpace(string(curCmdline)), fn), nil
 	case "/etc/default/grub":
-		return transformQuotedAssignment(existing, "GRUB_CMDLINE_LINUX_DEFAULT", fn), nil
+		return transformGrubConfig(existing, fn), nil
 	case "/etc/sdboot-manage.conf":
 		return transformQuotedAssignment(existing, "LINUX_OPTIONS", fn), nil
 	case "/etc/kernel/cmdline":
@@ -271,9 +325,15 @@ func transformLimineConfig(existing, currentCmdline string, fn func(string) stri
 	lines := strings.Split(existing, "\n")
 	found := false
 	for i, line := range lines {
-		if m := limineDefaultRe.FindStringSubmatch(line); len(m) == 4 {
+		if m := limineDefaultDQRe.FindStringSubmatch(line); len(m) == 4 {
 			newVal := fn(m[2])
 			lines[i] = fmt.Sprintf(`%s"%s"%s`, m[1], newVal, m[3])
+			found = true
+			break
+		}
+		if m := limineDefaultSQRe.FindStringSubmatch(line); len(m) == 4 {
+			newVal := fn(m[2])
+			lines[i] = fmt.Sprintf(`%s'%s'%s`, m[1], newVal, m[3])
 			found = true
 			break
 		}
@@ -294,14 +354,125 @@ func transformLimineConfig(existing, currentCmdline string, fn func(string) stri
 	return out
 }
 
+func matchQuotedVarLine(line, key string) (prefix, quote, val, suffix string, ok bool) {
+	dqRe := regexp.MustCompile(`^(\s*` + regexp.QuoteMeta(key) + `\s*=\s*)"([^"]*)"(.*)$`)
+	if m := dqRe.FindStringSubmatch(line); len(m) == 4 {
+		return m[1], `"`, m[2], m[3], true
+	}
+	sqRe := regexp.MustCompile(`^(\s*` + regexp.QuoteMeta(key) + `\s*=\s*)'([^']*)'(.*)$`)
+	if m := sqRe.FindStringSubmatch(line); len(m) == 4 {
+		return m[1], `'`, m[2], m[3], true
+	}
+	return "", "", "", "", false
+}
+
+// transformGrubConfig updates GRUB_CMDLINE_LINUX_DEFAULT and GRUB_CMDLINE_LINUX
+// consistently so flags placed in either variable are properly updated or removed
+// without leaving behind stale duplicates or losing existing vfio-pci.ids entries.
+func transformGrubConfig(existing string, fn func(string) string) string {
+	lines := strings.Split(existing, "\n")
+	defIdx, baseIdx := -1, -1
+	var defPre, defQ, defVal, defSuf string
+	var basePre, baseQ, baseVal, baseSuf string
+
+	for i, line := range lines {
+		if defIdx < 0 {
+			if p, q, v, s, ok := matchQuotedVarLine(line, "GRUB_CMDLINE_LINUX_DEFAULT"); ok {
+				defIdx, defPre, defQ, defVal, defSuf = i, p, q, v, s
+				continue
+			}
+		}
+		if baseIdx < 0 {
+			if p, q, v, s, ok := matchQuotedVarLine(line, "GRUB_CMDLINE_LINUX"); ok {
+				baseIdx, basePre, baseQ, baseVal, baseSuf = i, p, q, v, s
+			}
+		}
+	}
+
+	addedOnEmpty := strings.TrimSpace(fn(""))
+	isRemoval := addedOnEmpty == ""
+	hasManagedTokens := func(v string) bool {
+		// If v contains no tokens managed by fn, fn(v) simply appends addedOnEmpty.
+		expectedPlain := strings.TrimSpace(strings.Join(strings.Fields(v+" "+addedOnEmpty), " "))
+		actual := strings.TrimSpace(strings.Join(strings.Fields(fn(v)), " "))
+		return actual != expectedPlain
+	}
+
+	switch {
+	case defIdx >= 0 && baseIdx >= 0:
+		if isRemoval {
+			lines[defIdx] = defPre + defQ + fn(defVal) + defQ + defSuf
+			lines[baseIdx] = basePre + baseQ + fn(baseVal) + baseQ + baseSuf
+		} else if hasManagedTokens(baseVal) && !hasManagedTokens(defVal) {
+			// Respect distros/configs that keep kernel parameters in GRUB_CMDLINE_LINUX.
+			lines[baseIdx] = basePre + baseQ + fn(baseVal) + baseQ + baseSuf
+		} else if hasManagedTokens(baseVal) && hasManagedTokens(defVal) {
+			// Consolidate managed tokens from both variables into GRUB_CMDLINE_LINUX_DEFAULT.
+			stripManaged := func(v string) string {
+				addedSet := make(map[string]bool)
+				for _, t := range strings.Fields(addedOnEmpty) {
+					if eq := strings.IndexByte(t, '='); eq > 0 {
+						addedSet[strings.ToLower(t[:eq+1])] = true
+					} else {
+						addedSet[strings.ToLower(t)] = true
+					}
+				}
+				var kept []string
+				var moved []string
+				for _, t := range strings.Fields(v) {
+					low := strings.ToLower(t)
+					matched := addedSet[low]
+					if !matched {
+						for pref := range addedSet {
+							if strings.HasSuffix(pref, "=") && strings.HasPrefix(low, pref) {
+								matched = true
+								break
+							}
+						}
+					}
+					if !matched && (strings.HasPrefix(low, "intel_iommu=") || strings.HasPrefix(low, "amd_iommu=") || strings.HasPrefix(low, "iommu=") || strings.HasPrefix(low, "vfio_pci.ids=")) {
+						matched = true
+					}
+					if matched {
+						moved = append(moved, t)
+					} else {
+						kept = append(kept, t)
+					}
+				}
+				defVal = strings.TrimSpace(strings.Join(append(moved, defVal), " "))
+				return strings.Join(kept, " ")
+			}
+			lines[baseIdx] = basePre + baseQ + stripManaged(baseVal) + baseQ + baseSuf
+			lines[defIdx] = defPre + defQ + fn(defVal) + defQ + defSuf
+		} else {
+			lines[defIdx] = defPre + defQ + fn(defVal) + defQ + defSuf
+		}
+	case defIdx >= 0:
+		lines[defIdx] = defPre + defQ + fn(defVal) + defQ + defSuf
+	case baseIdx >= 0:
+		lines[baseIdx] = basePre + baseQ + fn(baseVal) + baseQ + baseSuf
+	default:
+		newLine := fmt.Sprintf(`GRUB_CMDLINE_LINUX_DEFAULT="%s"`, fn(""))
+		trimmed := strings.TrimRight(existing, "\n")
+		if trimmed == "" {
+			return newLine + "\n"
+		}
+		return trimmed + "\n" + newLine + "\n"
+	}
+
+	out := strings.Join(lines, "\n")
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	return out
+}
+
 func transformQuotedAssignment(existing, key string, fn func(string) string) string {
-	re := regexp.MustCompile(`^(\s*` + regexp.QuoteMeta(key) + `\s*=)"([^"]*)"(.*)$`)
 	lines := strings.Split(existing, "\n")
 	found := false
 	for i, line := range lines {
-		if m := re.FindStringSubmatch(line); len(m) == 4 {
-			newVal := fn(m[2])
-			lines[i] = fmt.Sprintf(`%s"%s"%s`, m[1], newVal, m[3])
+		if pre, q, val, suf, ok := matchQuotedVarLine(line, key); ok {
+			lines[i] = pre + q + fn(val) + q + suf
 			found = true
 			break
 		}

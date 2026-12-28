@@ -1861,11 +1861,17 @@ func (a *App) layoutIOMMUControlCard(gtx layout.Context, rep *model.SystemReport
 	pendingPreview := a.pendingIOMMUPreview
 	a.mu.RUnlock()
 
+	activeByDefault := info.RuntimeActive && !info.ConfiguredGlobal && !info.NeedsReboot
+
 	badgeText := "Inactive"
 	badgeCol := Palette.StatusAmber
 	summary := fmt.Sprintf("IOMMU is currently inactive. Click Enable IOMMU to add '%s' to %s via Polkit (creates a backup automatically).", info.RecommendedFlags, info.ConfigPath)
 
 	switch {
+	case activeByDefault:
+		badgeText = fmt.Sprintf("Active (%d Groups)", info.GroupCount)
+		badgeCol = Palette.StatusGreen
+		summary = fmt.Sprintf("Active by default (%d isolation groups); flags not set in boot config (%s).", info.GroupCount, info.ConfigPath)
 	case info.RuntimeActive && !info.NeedsReboot:
 		badgeText = fmt.Sprintf("Active (%d Groups)", info.GroupCount)
 		badgeCol = Palette.StatusGreen
@@ -1875,9 +1881,15 @@ func (a *App) layoutIOMMUControlCard(gtx layout.Context, rep *model.SystemReport
 		badgeCol = Palette.StatusAmber
 		summary = fmt.Sprintf("IOMMU flags are written in %s. Reboot your machine and verify VT d / IOMMU is enabled in UEFI BIOS.", info.ConfigPath)
 	case !info.ConfiguredGlobal && info.RuntimeActive:
-		badgeText = "Disabled (Reboot Required)"
-		badgeCol = Palette.StatusAmber
-		summary = fmt.Sprintf("IOMMU flags were removed from %s. Reboot to apply the change.", info.ConfigPath)
+		if info.DefaultOn && !info.ExplicitlyDisabled {
+			badgeText = "Default Mode (Reboot Required)"
+			badgeCol = Palette.StatusAmber
+			summary = fmt.Sprintf("Explicit IOMMU boot flags were removed from %s. Reboot to return to kernel default IOMMU mode.", info.ConfigPath)
+		} else {
+			badgeText = "Disabled (Reboot Required)"
+			badgeCol = Palette.StatusAmber
+			summary = fmt.Sprintf("IOMMU flags were removed from %s. Reboot to apply the change.", info.ConfigPath)
+		}
 	}
 
 	title := info.CPUPlatform
@@ -1943,10 +1955,20 @@ func (a *App) layoutIOMMUControlCard(gtx layout.Context, rep *model.SystemReport
 						}
 						if info.ConfiguredGlobal {
 							lbl := "Disable IOMMU"
+							if info.DefaultOn {
+								lbl = "Remove Boot Flags"
+							}
 							if applying {
 								lbl = "Applying..."
 							}
 							return flatButton(gtx, a.theme, &a.btnIOMMUOff, lbl, false)
+						}
+						if activeByDefault || (info.DefaultOn && info.RuntimeActive && !info.ExplicitlyDisabled) {
+							lbl := "Add Boot Flags"
+							if applying {
+								lbl = "Applying..."
+							}
+							return flatButton(gtx, a.theme, &a.btnIOMMUOn, lbl, false)
 						}
 						lbl := "Enable IOMMU"
 						if applying {
@@ -2029,7 +2051,11 @@ func (a *App) layoutIOMMUControlCard(gtx layout.Context, rep *model.SystemReport
 func (a *App) layoutKernelIOMMURow(gtx layout.Context, k model.KernelBootEntry) layout.Dimensions {
 	flagsTxt := k.IOMMUFlags
 	if flagsTxt == "" {
-		flagsTxt = "No IOMMU flags configured"
+		if k.IOMMUStatus == "Active (Default)" || k.IOMMUStatus == "Default (No Boot Flags)" {
+			flagsTxt = "Active by default; flags not set in boot config"
+		} else {
+			flagsTxt = "No IOMMU flags configured"
+		}
 	}
 	sub := k.Version
 	if k.BootManager != "" {

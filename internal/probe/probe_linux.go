@@ -1005,26 +1005,52 @@ func probeLinuxIOMMUInfo(host model.HostInfo, cpu model.CPUInfo, rawCmdline stri
 	globalCmdline, perKernelCmdlines := readBootloaderKernelCmdlines(host.BootManager, cfgPath)
 	globalIOMMUFlags := extractIOMMUFlags(globalCmdline)
 	globalConfigured := hasIOMMUEnabled(globalCmdline, cpu.Vendor)
+	globalDisabled := hasIOMMUExplicitlyDisabled(globalCmdline)
+	defaultOn := isKernelIOMMUDefaultOn(host.KernelVersion, cpu.Vendor, cpu.IOMMUAvailable, runtimeFlags)
 
-	kernels := buildKernelIOMMUEntries(host, cpu, globalConfigured, globalIOMMUFlags, perKernelCmdlines, runtimeFlags, cfgPath)
+	kernels := buildKernelIOMMUEntries(host, cpu, globalConfigured, globalDisabled, defaultOn, globalIOMMUFlags, perKernelCmdlines, runtimeFlags, cfgPath)
 
-	needsReboot := (globalConfigured && !cpu.IOMMUAvailable) || (!globalConfigured && cpu.IOMMUAvailable && runtimeFlags != "")
+	needsReboot := (globalConfigured && !cpu.IOMMUAvailable) ||
+		(globalDisabled && cpu.IOMMUAvailable) ||
+		(!globalConfigured && cpu.IOMMUAvailable && runtimeFlags != "")
 
 	return model.IOMMUInfo{
-		Applicable:       true,
-		RuntimeActive:    cpu.IOMMUAvailable,
-		GroupCount:       groupCount,
-		CPUPlatform:      platform,
-		RecommendedFlags: recFlags,
-		RuntimeFlags:     runtimeFlags,
-		BootManager:      host.BootManager,
-		ConfigPath:       cfgPath,
-		UpdateCommand:    updateCmd,
-		ConfiguredGlobal: globalConfigured,
-		CanModify:        canModify,
-		NeedsReboot:      needsReboot,
-		Kernels:          kernels,
+		Applicable:         true,
+		RuntimeActive:      cpu.IOMMUAvailable,
+		DefaultOn:          defaultOn,
+		ExplicitlyDisabled: globalDisabled,
+		GroupCount:         groupCount,
+		CPUPlatform:        platform,
+		RecommendedFlags:   recFlags,
+		RuntimeFlags:       runtimeFlags,
+		BootManager:        host.BootManager,
+		ConfigPath:         cfgPath,
+		UpdateCommand:      updateCmd,
+		ConfiguredGlobal:   globalConfigured,
+		CanModify:          canModify,
+		NeedsReboot:        needsReboot,
+		Kernels:            kernels,
 	}
+}
+
+func isKernelIOMMUDefaultOn(kernelVer, cpuVendor string, runtimeActive bool, runtimeFlags string) bool {
+	if runtimeActive && runtimeFlags == "" {
+		return true
+	}
+	if kernelVer != "" {
+		for _, p := range []string{"/boot/config-" + kernelVer, "/usr/lib/modules/" + kernelVer + "/config"} {
+			if cfg, err := readBoundedFile(p, 512*1024); err == nil {
+				text := string(cfg)
+				if cpuVendor == "GenuineIntel" {
+					return strings.Contains(text, "\nCONFIG_INTEL_IOMMU_DEFAULT_ON=y\n") || strings.HasPrefix(text, "CONFIG_INTEL_IOMMU_DEFAULT_ON=y\n")
+				}
+				if cpuVendor == "AuthenticAMD" {
+					return strings.Contains(text, "\nCONFIG_AMD_IOMMU=y\n") || strings.HasPrefix(text, "CONFIG_AMD_IOMMU=y\n")
+				}
+			}
+		}
+	}
+	return cpuVendor == "AuthenticAMD"
 }
 
 func readBootloaderKernelCmdlines(bootMgr, cfgPath string) (globalCmdline string, perKernel map[string]string) {
@@ -1033,18 +1059,22 @@ func readBootloaderKernelCmdlines(bootMgr, cfgPath string) (globalCmdline string
 	switch bootMgr {
 	case "Limine":
 		if data, err := readBoundedFile("/etc/default/limine", 128*1024); err == nil {
-			limineLineRe := regexp.MustCompile(`^\s*KERNEL_CMDLINE\[([^\]]+)\]\s*\+?="([^"]*)"`)
+			limineLineRe := regexp.MustCompile(`^\s*KERNEL_CMDLINE\[\s*([^\]]+?)\s*\]\s*\+?=\s*(?:"([^"]*)"|'([^']*)')`)
 			sc := bufio.NewScanner(bytes.NewReader(data))
 			for sc.Scan() {
-				if m := limineLineRe.FindStringSubmatch(sc.Text()); len(m) == 3 {
+				if m := limineLineRe.FindStringSubmatch(sc.Text()); len(m) == 4 {
 					key := strings.Trim(strings.TrimSpace(m[1]), `"'`)
+					val := m[2]
+					if val == "" {
+						val = m[3]
+					}
 					if strings.EqualFold(key, "default") {
 						if globalCmdline != "" {
 							globalCmdline += " "
 						}
-						globalCmdline += m[2]
+						globalCmdline += val
 					} else {
-						perKernel[strings.ToLower(key)] = m[2]
+						perKernel[strings.ToLower(key)] = val
 					}
 				}
 			}
@@ -1068,25 +1098,33 @@ func readBootloaderKernelCmdlines(bootMgr, cfgPath string) (globalCmdline string
 
 	case "GRUB":
 		if data, err := readBoundedFile("/etc/default/grub", 128*1024); err == nil {
-			re := regexp.MustCompile(`^\s*GRUB_CMDLINE_LINUX(?:_DEFAULT)?="([^"]*)"`)
+			re := regexp.MustCompile(`^\s*GRUB_CMDLINE_LINUX(?:_DEFAULT)?\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 			sc := bufio.NewScanner(bytes.NewReader(data))
 			for sc.Scan() {
-				if m := re.FindStringSubmatch(sc.Text()); len(m) == 2 {
-					if globalCmdline != "" {
+				if m := re.FindStringSubmatch(sc.Text()); len(m) == 3 {
+					val := m[1]
+					if val == "" {
+						val = m[2]
+					}
+					if globalCmdline != "" && val != "" {
 						globalCmdline += " "
 					}
-					globalCmdline += m[1]
+					globalCmdline += val
 				}
 			}
 		}
 
 	case "systemd boot":
 		if data, err := readBoundedFile("/etc/sdboot-manage.conf", 128*1024); err == nil {
-			re := regexp.MustCompile(`^\s*LINUX_OPTIONS="([^"]*)"`)
+			re := regexp.MustCompile(`^\s*LINUX_OPTIONS\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 			sc := bufio.NewScanner(bytes.NewReader(data))
 			for sc.Scan() {
-				if m := re.FindStringSubmatch(sc.Text()); len(m) == 2 {
-					globalCmdline = m[1]
+				if m := re.FindStringSubmatch(sc.Text()); len(m) == 3 {
+					if m[1] != "" {
+						globalCmdline = m[1]
+					} else {
+						globalCmdline = m[2]
+					}
 				}
 			}
 		}
@@ -1143,6 +1181,8 @@ func buildKernelIOMMUEntries(
 	host model.HostInfo,
 	cpu model.CPUInfo,
 	globalConfigured bool,
+	globalDisabled bool,
+	defaultOn bool,
 	globalFlags string,
 	perKernel map[string]string,
 	runtimeFlags string,
@@ -1189,29 +1229,19 @@ func buildKernelIOMMUEntries(
 
 		// Match per-kernel bootloader override if present, otherwise inherit global config
 		configured := globalConfigured
+		disabled := globalDisabled
 		flags := globalFlags
 		for k, cmd := range perKernel {
 			if strings.Contains(strings.ToLower(ver), k) || strings.Contains(k, strings.ToLower(ver)) {
 				configured = hasIOMMUEnabled(cmd, cpu.Vendor)
+				disabled = hasIOMMUExplicitlyDisabled(cmd)
 				flags = extractIOMMUFlags(cmd)
 				break
 			}
 		}
 
 		active := isRunning && cpu.IOMMUAvailable
-		status := "Disabled"
-		switch {
-		case active && configured:
-			status = "Active"
-		case active && !configured && runtimeFlags != "":
-			status = "Disabled (Reboot Required)"
-		case active:
-			status = "Active"
-		case configured && isRunning:
-			status = "Configured (Reboot Required)"
-		case configured:
-			status = "Enabled"
-		}
+		status := classifyKernelIOMMUStatus(isRunning, active, configured, disabled, defaultOn, runtimeFlags)
 
 		if flags == "" && isRunning && runtimeFlags != "" {
 			flags = runtimeFlags
@@ -1231,6 +1261,32 @@ func buildKernelIOMMUEntries(
 	}
 
 	return entries
+}
+
+func classifyKernelIOMMUStatus(isRunning, active, configured, disabled, defaultOn bool, runtimeFlags string) string {
+	switch {
+	case disabled && active:
+		return "Disabled (Reboot Required)"
+	case disabled:
+		return "Disabled"
+	case active && configured:
+		return "Active"
+	case active && !configured && runtimeFlags != "":
+		if defaultOn {
+			return "Default Mode (Reboot Required)"
+		}
+		return "Disabled (Reboot Required)"
+	case active:
+		return "Active (Default)"
+	case configured && isRunning:
+		return "Configured (Reboot Required)"
+	case configured:
+		return "Enabled"
+	case defaultOn:
+		return "Default (No Boot Flags)"
+	default:
+		return "Disabled"
+	}
 }
 
 func formatKernelDisplayName(ver string) string {
@@ -1266,11 +1322,18 @@ func extractIOMMUFlags(cmdline string) string {
 	return strings.Join(flags, " ")
 }
 
-func hasIOMMUEnabled(cmdline, cpuVendor string) bool {
+func hasIOMMUExplicitlyDisabled(cmdline string) bool {
 	lower := " " + strings.ToLower(cmdline) + " "
-	if strings.Contains(lower, " intel_iommu=off ") || strings.Contains(lower, " amd_iommu=off ") || strings.Contains(lower, " iommu=off ") {
+	return strings.Contains(lower, " intel_iommu=off ") ||
+		strings.Contains(lower, " amd_iommu=off ") ||
+		strings.Contains(lower, " iommu=off ")
+}
+
+func hasIOMMUEnabled(cmdline, cpuVendor string) bool {
+	if hasIOMMUExplicitlyDisabled(cmdline) {
 		return false
 	}
+	lower := " " + strings.ToLower(cmdline) + " "
 	if cpuVendor == "GenuineIntel" {
 		return strings.Contains(lower, " intel_iommu=on ")
 	}

@@ -253,19 +253,21 @@ type DisplayMuxInfo struct {
 
 // IOMMUInfo captures host IOMMU state, bootloader config metadata, and per-kernel IOMMU entries.
 type IOMMUInfo struct {
-	Applicable       bool              `json:"applicable"`
-	RuntimeActive    bool              `json:"runtime_active"`
-	GroupCount       int               `json:"group_count"`
-	CPUPlatform      string            `json:"cpu_platform"`      // Intel VT d, AMD Vi / IOMMU
-	RecommendedFlags string            `json:"recommended_flags"` // intel_iommu=on iommu=pt
-	RuntimeFlags     string            `json:"runtime_flags,omitempty"`
-	BootManager      string            `json:"boot_manager"`
-	ConfigPath       string            `json:"config_path,omitempty"`
-	UpdateCommand    string            `json:"update_command,omitempty"`
-	ConfiguredGlobal bool              `json:"configured_global"`
-	CanModify        bool              `json:"can_modify"`
-	NeedsReboot      bool              `json:"needs_reboot"`
-	Kernels          []KernelBootEntry `json:"kernels,omitempty"`
+	Applicable         bool              `json:"applicable"`
+	RuntimeActive      bool              `json:"runtime_active"`
+	DefaultOn          bool              `json:"default_on,omitempty"`
+	ExplicitlyDisabled bool              `json:"explicitly_disabled,omitempty"`
+	GroupCount         int               `json:"group_count"`
+	CPUPlatform        string            `json:"cpu_platform"`      // Intel VT d, AMD Vi / IOMMU
+	RecommendedFlags   string            `json:"recommended_flags"` // intel_iommu=on iommu=pt
+	RuntimeFlags       string            `json:"runtime_flags,omitempty"`
+	BootManager        string            `json:"boot_manager"`
+	ConfigPath         string            `json:"config_path,omitempty"`
+	UpdateCommand      string            `json:"update_command,omitempty"`
+	ConfiguredGlobal   bool              `json:"configured_global"`
+	CanModify          bool              `json:"can_modify"`
+	NeedsReboot        bool              `json:"needs_reboot"`
+	Kernels            []KernelBootEntry `json:"kernels,omitempty"`
 }
 
 // KernelBootEntry represents an installed kernel or bootloader entry and its IOMMU state.
