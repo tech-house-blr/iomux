@@ -24,3 +24,16 @@ func TestIdenticalGPUPeers(t *testing.T) {
 		t.Fatalf("expected nil for out of range index, got %v", peers)
 	}
 }
+
+func TestHasNonVFIOCompanion(t *testing.T) {
+	if !hasNonVFIOCompanion(model.GPUDevice{
+		CompanionDevices: []string{"01:00.1 Audio [10de:22be] (snd_hda_intel)"},
+	}) {
+		t.Fatalf("expected snd_hda_intel companion to flag partial VFIO")
+	}
+	if hasNonVFIOCompanion(model.GPUDevice{
+		CompanionDevices: []string{"01:00.1 Audio [10de:22be] (vfio-pci)"},
+	}) {
+		t.Fatalf("expected vfio-pci companion to pass")
+	}
+}

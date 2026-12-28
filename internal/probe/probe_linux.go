@@ -803,6 +803,10 @@ func probeLinuxGPUs(ctx context.Context, kernelVer string) []model.GPUDevice {
 			}
 		}
 		isDiscrete := isLikelyDiscreteGPU(vendorKey, name, vram)
+		// On Linux, an Intel GPU on root bus 0000:00:* (e.g. 0000:00:02.0) is always integrated.
+		if vendorKey == "intel" && strings.HasPrefix(c.bdf, "0000:00:") {
+			isDiscrete = false
+		}
 		if vram == 0 && isDiscrete {
 			vram = estimateDiscreteBARBytes(filepath.Join(c.dir, "resource"))
 		}
@@ -1885,6 +1889,20 @@ func probeLinuxVMs(ctx context.Context, procs linuxProcInfo) (type1 []model.Virt
 		}
 	}
 
+	// Pre-index running QEMU guest names so the XML fallback does not mislabel a running VM as Shut Off.
+	runningQEMUNames := make(map[string]bool, len(procs.cmdlines))
+	for _, argv := range procs.cmdlines {
+		for idx := 0; idx < len(argv); idx++ {
+			if argv[idx] == "-name" && idx+1 < len(argv) {
+				raw := strings.Split(argv[idx+1], ",")[0]
+				raw = strings.TrimPrefix(raw, "guest=")
+				if raw != "" {
+					runningQEMUNames[raw] = true
+				}
+			}
+		}
+	}
+
 	// 2b. Fallback: scan readable libvirt XML files directly if daemon socket was unreachable (capped at 128)
 	const maxLibvirtXMLFiles = 128
 	matches, _ := filepath.Glob("/etc/libvirt/qemu/*.xml")
@@ -1907,6 +1925,9 @@ func probeLinuxVMs(ctx context.Context, procs linuxProcInfo) (type1 []model.Virt
 		enrichVMFromLibvirtXML(&vm, raw)
 		if vm.Name == "" || !isSafeVMName(vm.Name) || seenNames[vm.Name] {
 			continue
+		}
+		if runningQEMUNames[vm.Name] {
+			vm.State = "Running"
 		}
 		seenNames[vm.Name] = true
 		type1 = append(type1, vm)

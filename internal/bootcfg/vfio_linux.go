@@ -342,6 +342,8 @@ func buildModprobeVFIOConf(ids []string) string {
 	b.WriteString("softdep i915 pre: vfio-pci\n")
 	b.WriteString("softdep xe pre: vfio-pci\n")
 	b.WriteString("softdep snd_hda_intel pre: vfio-pci\n")
+	b.WriteString("softdep xhci_pci pre: vfio-pci\n")
+	b.WriteString("softdep i2c_nvidia_gpu pre: vfio-pci\n")
 	return b.String()
 }
 

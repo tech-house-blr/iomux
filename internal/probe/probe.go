@@ -49,10 +49,27 @@ func isLikelyDiscreteGPU(vendorKey, name string, vram uint64) bool {
 		return true
 	}
 	if vendorKey == "intel" {
-		return strings.Contains(lower, "arc") || strings.Contains(lower, "dg1") || strings.Contains(lower, "dg2") || strings.Contains(lower, "battlemage")
+		// Intel Core Ultra integrated GPUs are named "Intel Arc Graphics" or "Intel Arc 140V".
+		// Only match dedicated Arc A/B/Pro series and DG1/DG2/Battlemage/Alchemist dGPUs.
+		return strings.Contains(lower, "arc a") ||
+			strings.Contains(lower, "arc b") ||
+			strings.Contains(lower, "arc pro") ||
+			strings.Contains(lower, "dg1") ||
+			strings.Contains(lower, "dg2") ||
+			strings.Contains(lower, "battlemage") ||
+			strings.Contains(lower, "alchemist")
 	}
 	if vendorKey == "amd" {
-		if strings.Contains(lower, "rx ") || strings.Contains(lower, "pro ") || strings.Contains(lower, "xt") || strings.Contains(lower, "radeon vii") || vram >= 3*1024*1024*1024 {
+		// Modern AMD Ryzen APUs (780M/890M/Strix/Phoenix/etc.) often have 4-8 GB BIOS UMA VRAM.
+		for _, apu := range []string{
+			"integrated", "780m", "890m", "880m", "760m", "740m", "680m", "660m",
+			"vega", "raphael", "phoenix", "rembrandt", "cezanne", "renoir", "strix", "hawk point", "granite ridge",
+		} {
+			if strings.Contains(lower, apu) {
+				return false
+			}
+		}
+		if strings.Contains(lower, "rx ") || strings.Contains(lower, "pro ") || strings.Contains(lower, " xt") || strings.Contains(lower, "radeon vii") || vram >= 3*1024*1024*1024 {
 			return true
 		}
 		return false
