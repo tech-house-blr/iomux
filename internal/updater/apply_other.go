@@ -5,6 +5,7 @@ package updater
 import (
 	"context"
 	"fmt"
+	"os/exec"
 )
 
 // ApplyAndRestart is supported on Linux and Windows.
@@ -15,3 +16,5 @@ func ApplyAndRestart(_ context.Context, _ CheckResult) error {
 func relaunchBinary(_ string) error {
 	return fmt.Errorf("relaunch is not supported on this operating system")
 }
+
+func configureHiddenCmd(_ *exec.Cmd) {}

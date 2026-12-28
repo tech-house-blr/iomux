@@ -101,6 +101,7 @@ type App struct {
 	updateResult     *updater.CheckResult
 	updateMsg        string
 	updateErr        bool
+	startupToast     string
 	btnCheckUpdate   widget.Clickable
 	btnInstallUpdate widget.Clickable
 	btnDismissUpdate widget.Clickable
@@ -123,7 +124,7 @@ func NewApp(w *app.Window, startupVerify updater.StartupVerifyResult) *App {
 	if startupVerify.Message != "" {
 		a.updateMsg = startupVerify.Message
 		a.updateErr = startupVerify.Status != "verified"
-		a.toastMsg = startupVerify.Message
+		a.startupToast = startupVerify.Message
 	}
 	a.scrollList.Axis = layout.Vertical
 	return a
@@ -132,6 +133,10 @@ func NewApp(w *app.Window, startupVerify updater.StartupVerifyResult) *App {
 // Run starts the window event loop and runs the initial hardware audit.
 func (a *App) Run() error {
 	a.triggerAudit()
+	if a.startupToast != "" {
+		a.setToast(a.startupToast)
+		a.startupToast = ""
+	}
 	if a.updateCfg.AutoCheckOnStartup {
 		a.checkForUpdates(true)
 	}

@@ -145,6 +145,7 @@ func TestStartupVerifyAndAutoRollback(t *testing.T) {
 	exePath := filepath.Join(dir, "iomux-gui")
 	bakPath := filepath.Join(dir, "iomux-gui.prev")
 	pendPath := filepath.Join(dir, "update-pending.json")
+	notPath := filepath.Join(dir, "update-notice.json")
 
 	// 1. Verified startup removes backup and pending state
 	newBytes := []byte("new-binary-v1.2.0")
@@ -160,7 +161,7 @@ func TestStartupVerifyAndAutoRollback(t *testing.T) {
 		TargetPath:      exePath,
 		BackupPath:      bakPath,
 	})
-	vr := verifyOrRollback(pendPath, exePath, "v1.2.0", false)
+	vr := verifyOrRollback(pendPath, notPath, exePath, "v1.2.0", false)
 	if vr.Status != "verified" {
 		t.Fatalf("expected verified status, got %+v", vr)
 	}
@@ -178,12 +179,58 @@ func TestStartupVerifyAndAutoRollback(t *testing.T) {
 		TargetPath:      exePath,
 		BackupPath:      bakPath,
 	})
-	rr := verifyOrRollback(pendPath, exePath, "v1.2.0", false)
+	rr := verifyOrRollback(pendPath, notPath, exePath, "v1.2.0", false)
 	if rr.Status != "rolled_back" {
 		t.Fatalf("expected rolled_back status, got %+v", rr)
 	}
 	restored, err := os.ReadFile(exePath)
 	if err != nil || string(restored) != string(oldBytes) {
 		t.Fatalf("expected previous binary restored, got %q (err=%v)", string(restored), err)
+	}
+
+	// 3. One-shot rollback notice is surfaced on the restored binary's startup and then cleared
+	noticeData, _ := json.Marshal(StartupVerifyResult{Status: "rolled_back", Message: "Restored v1.1.1"})
+	_ = writePrivateJSONAtomic(notPath, noticeData)
+	nr := verifyOrRollback(pendPath, notPath, exePath, "v1.1.1", false)
+	if nr.Status != "rolled_back" || nr.Message != "Restored v1.1.1" {
+		t.Fatalf("expected one-shot rollback notice, got %+v", nr)
+	}
+	if _, err := os.Stat(notPath); !os.IsNotExist(err) {
+		t.Fatalf("expected notice file removed after first read")
+	}
+}
+
+func TestValidateSelfTestOutputExact(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	good := FormatSelfTestOutput("v1.2.0", sha)
+	if err := validateSelfTestOutput(good, "v1.2.0", sha); err != nil {
+		t.Fatalf("expected valid self-test output, got %v", err)
+	}
+	// Prefix collision ("v1.2" must NOT match "v1.20")
+	if err := validateSelfTestOutput(FormatSelfTestOutput("v1.20", sha), "v1.2", sha); err == nil {
+		t.Fatalf("expected version mismatch error for v1.20 vs v1.2")
+	}
+	// Wrong SHA must fail
+	if err := validateSelfTestOutput(FormatSelfTestOutput("v1.2.0", strings.Repeat("b", 64)), "v1.2.0", sha); err == nil {
+		t.Fatalf("expected SHA mismatch error")
+	}
+}
+
+func TestGitHubRateLimitError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	src := &GitHubReleaseSource{
+		Owner:      "tech-house-blr",
+		Repo:       "iomux",
+		APIBaseURL: srv.URL,
+		Client:     srv.Client(),
+	}
+	_, err := src.Latest(context.Background())
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "rate limit") {
+		t.Fatalf("expected friendly rate limit error, got %v", err)
 	}
 }

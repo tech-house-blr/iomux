@@ -441,6 +441,9 @@ func readLoadedKernelModules() map[string]bool {
 			mods[fields[0]] = true
 		}
 	}
+	if sc.Err() != nil {
+		return mods
+	}
 	return mods
 }
 
@@ -1779,6 +1782,9 @@ func estimateDiscreteBARBytes(resourcePath string) uint64 {
 			}
 		}
 	}
+	if sc.Err() != nil {
+		return 0
+	}
 	// Only trust BAR size when >= 512 MiB (ignores 256 MiB ReBAR-disabled apertures)
 	if maxPrefetch >= 512*1024*1024 {
 		return maxPrefetch
@@ -1834,6 +1840,9 @@ func lookupPCIDeviceNames(neededVendors map[string]bool) map[string]string {
 			desc := strings.TrimSpace(line[5:])
 			result[currentVendor+":"+dev] = desc
 		}
+	}
+	if sc.Err() != nil {
+		return result
 	}
 	return result
 }
@@ -2130,6 +2139,9 @@ func parseOSRelease(path string) map[string]string {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			m[k] = strings.Trim(v, `"'`)
 		}
+	}
+	if sc.Err() != nil {
+		return m
 	}
 	return m
 }

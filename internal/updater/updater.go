@@ -134,6 +134,11 @@ func (g *GitHubReleaseSource) Latest(ctx context.Context) (Release, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		if resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.StatusCode == http.StatusTooManyRequests {
+			return Release{}, fmt.Errorf("GitHub API rate limit reached; try again later")
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return Release{}, fmt.Errorf("release server returned HTTP %d", resp.StatusCode)
 	}
@@ -421,6 +426,9 @@ func downloadAndVerifyWithClient(ctx context.Context, targetDir string, res Chec
 	if !allowCustomHost && !isAllowedDownloadURL(res.BinaryAsset.DownloadURL) {
 		return "", "", fmt.Errorf("refusing to download from untrusted URL")
 	}
+	if err := checkDirWritable(targetDir); err != nil {
+		return "", "", err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, res.BinaryAsset.DownloadURL, nil)
 	if err != nil {
@@ -526,23 +534,60 @@ func runStagedSelfTest(ctx context.Context, stagedPath, expectedVersion, expecte
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, stagedPath, "--self-test")
+	cmd.Env = sanitizedSelfTestEnv()
+	configureHiddenCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("staged binary failed pre-swap self-test: %w", err)
 	}
-	line := strings.TrimSpace(string(out))
-	if !strings.HasPrefix(line, "iomux-self-test ") {
+	return validateSelfTestOutput(string(out), expectedVersion, expectedSHA)
+}
+
+func validateSelfTestOutput(raw, expectedVersion, expectedSHA string) error {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) < 3 || fields[0] != "iomux-self-test" {
 		return fmt.Errorf("staged binary returned unexpected self-test output")
 	}
-	wantSHA := "sha256=" + strings.ToLower(expectedSHA)
-	if !strings.Contains(strings.ToLower(line), wantSHA) {
-		return fmt.Errorf("staged binary self-test SHA-256 did not match expected fingerprint")
-	}
-	if expectedVersion != "" && !strings.Contains(line, "version=dev") {
-		if !strings.Contains(line, "version="+expectedVersion) {
-			return fmt.Errorf("staged binary version did not match %s", expectedVersion)
+	kv := make(map[string]string, len(fields)-1)
+	for _, f := range fields[1:] {
+		if k, v, ok := strings.Cut(f, "="); ok {
+			kv[strings.ToLower(k)] = v
 		}
 	}
+	gotSHA := strings.ToLower(kv["sha256"])
+	if gotSHA == "" || gotSHA != strings.ToLower(strings.TrimSpace(expectedSHA)) {
+		return fmt.Errorf("staged binary self-test SHA-256 did not match expected fingerprint")
+	}
+	gotVer := kv["version"]
+	if expectedVersion != "" && gotVer != "dev" && gotVer != expectedVersion {
+		return fmt.Errorf("staged binary version %q did not match %q", gotVer, expectedVersion)
+	}
+	return nil
+}
+
+func sanitizedSelfTestEnv() []string {
+	var clean []string
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "LD_") ||
+			strings.HasPrefix(upper, "ENV=") ||
+			strings.HasPrefix(upper, "BASH_ENV=") ||
+			strings.HasPrefix(upper, "IFS=") {
+			continue
+		}
+		clean = append(clean, kv)
+	}
+	return clean
+}
+
+func checkDirWritable(dir string) error {
+	tmp, err := os.CreateTemp(dir, ".iomux-writecheck-*.tmp")
+	if err != nil {
+		return fmt.Errorf("install directory %s is not writable: %w", dir, err)
+	}
+	p := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(p)
 	return nil
 }
 
@@ -570,6 +615,14 @@ func pendingPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "update-pending.json"), nil
+}
+
+func noticePath() (string, error) {
+	dir, err := stateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "update-notice.json"), nil
 }
 
 // LoadConfig loads persisted OTA settings (returns defaults if missing).
@@ -669,6 +722,7 @@ func VerifyOrRollbackOnStartup() StartupVerifyResult {
 	if err != nil {
 		return StartupVerifyResult{}
 	}
+	nPath, _ := noticePath()
 	exe, err := os.Executable()
 	if err != nil {
 		return StartupVerifyResult{}
@@ -676,15 +730,26 @@ func VerifyOrRollbackOnStartup() StartupVerifyResult {
 	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
 		exe = resolved
 	}
-	return verifyOrRollback(pPath, exe, version.Current(), true)
+	return verifyOrRollback(pPath, nPath, exe, version.Current(), true)
 }
 
-func verifyOrRollback(pPath, currentExe, currentVer string, allowRelaunch bool) StartupVerifyResult {
+func verifyOrRollback(pPath, nPath, currentExe, currentVer string, allowRelaunch bool) StartupVerifyResult {
 	pending, err := loadPendingUpdateAt(pPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// Best-effort cleanup of any leftover .prev backup from a previous Windows update
 			_ = os.Remove(currentExe + ".prev")
+			// Surface any one-shot rollback notice written right before relaunching the restored binary
+			if nPath != "" {
+				if raw, rerr := os.ReadFile(nPath); rerr == nil {
+					_ = os.Remove(nPath)
+					var notice StartupVerifyResult
+					if json.Unmarshal(raw, &notice) == nil && notice.Message != "" {
+						notice.Relaunched = false
+						return notice
+					}
+				}
+			}
 			return StartupVerifyResult{}
 		}
 		_ = os.Remove(pPath)
@@ -698,7 +763,7 @@ func verifyOrRollback(pPath, currentExe, currentVer string, allowRelaunch bool) 
 	if hashOK && verOK {
 		_ = os.Remove(pPath)
 		if pending.BackupPath != "" {
-			_ = os.Remove(pending.BackupPath)
+			removeWithRetry(pending.BackupPath, 6, 100*time.Millisecond)
 		}
 		return StartupVerifyResult{
 			Status:  "verified",
@@ -708,17 +773,23 @@ func verifyOrRollback(pPath, currentExe, currentVer string, allowRelaunch bool) 
 
 	// Fingerprint or version mismatch: restore the previous binary from BackupPath.
 	_ = os.Remove(pPath)
+	rollbackMsg := fmt.Sprintf("Update to %s failed fingerprint verification; restored previous version %s.", pending.ExpectedVersion, pending.PreviousVersion)
 	if pending.BackupPath != "" && pending.TargetPath != "" {
 		if rerr := restoreBackup(pending.BackupPath, pending.TargetPath); rerr == nil {
 			relaunched := false
 			if allowRelaunch {
+				if nPath != "" {
+					if data, merr := json.Marshal(StartupVerifyResult{Status: "rolled_back", Message: rollbackMsg}); merr == nil {
+						_ = writePrivateJSONAtomic(nPath, append(data, '\n'))
+					}
+				}
 				if err := relaunchBinary(pending.TargetPath); err == nil {
 					relaunched = true
 				}
 			}
 			return StartupVerifyResult{
 				Status:     "rolled_back",
-				Message:    fmt.Sprintf("Update fingerprint verification failed; restored previous version %s.", pending.PreviousVersion),
+				Message:    rollbackMsg,
 				Relaunched: relaunched,
 			}
 		}
@@ -726,6 +797,15 @@ func verifyOrRollback(pPath, currentExe, currentVer string, allowRelaunch bool) 
 	return StartupVerifyResult{
 		Status:  "warning",
 		Message: "Update verification failed and automatic rollback could not restore the backup binary.",
+	}
+}
+
+func removeWithRetry(path string, attempts int, delay time.Duration) {
+	for i := 0; i < attempts; i++ {
+		if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(delay)
 	}
 }
 

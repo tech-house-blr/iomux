@@ -18,6 +18,9 @@ import (
 // Linux binary, saving a backup and pending-verification manifest before
 // spawning the updated binary. On success, the caller should exit promptly.
 func ApplyAndRestart(ctx context.Context, res CheckResult) error {
+	if os.Geteuid() == 0 {
+		return fmt.Errorf("run IOMux as your regular user (not root) to perform OTA self-updates")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate running binary: %w", err)
@@ -72,6 +75,10 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 	}
 	cleanupStaged = false
 
+	// If the user also installed IOMux into ~/.local/iomux/bin/iomux-gui via Settings
+	// and ran this update from a different copy, keep the installed App Menu binary in sync.
+	syncInstalledAppMenuBinary(exe)
+
 	if err := relaunchBinary(exe); err != nil {
 		// Roll back immediately if the new process failed to start.
 		_ = os.Rename(backupPath, exe)
@@ -81,6 +88,23 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 	return nil
 }
 
+func syncInstalledAppMenuBinary(updatedExe string) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	installed := filepath.Join(filepath.Clean(home), ".local", "iomux", "bin", "iomux-gui")
+	instInfo, err := os.Lstat(installed)
+	if err != nil || instInfo.Mode()&os.ModeSymlink != 0 || !instInfo.Mode().IsRegular() {
+		return
+	}
+	exeInfo, err := os.Stat(updatedExe)
+	if err != nil || os.SameFile(instInfo, exeInfo) {
+		return
+	}
+	_ = copyFileAtomic(updatedExe, installed, 0o700)
+}
+
 func relaunchBinary(exe string) error {
 	cmd := exec.Command(exe)
 	cmd.Stdout = os.Stdout
@@ -88,3 +112,5 @@ func relaunchBinary(exe string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd.Start()
 }
+
+func configureHiddenCmd(_ *exec.Cmd) {}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/tech-house-blr/iomux/internal/version"
@@ -79,4 +80,8 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 func relaunchBinary(exe string) error {
 	cmd := exec.Command(exe)
 	return cmd.Start()
+}
+
+func configureHiddenCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 }
