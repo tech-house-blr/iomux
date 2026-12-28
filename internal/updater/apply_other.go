@@ -1,0 +1,17 @@
+//go:build !linux && !windows
+
+package updater
+
+import (
+	"context"
+	"fmt"
+)
+
+// ApplyAndRestart is supported on Linux and Windows.
+func ApplyAndRestart(_ context.Context, _ CheckResult) error {
+	return fmt.Errorf("self-update is not supported on this operating system")
+}
+
+func relaunchBinary(_ string) error {
+	return fmt.Errorf("relaunch is not supported on this operating system")
+}

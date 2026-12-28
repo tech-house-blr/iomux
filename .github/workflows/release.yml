@@ -47,7 +47,7 @@ jobs:
       - name: Vet and build Linux & Windows binaries
         run: |
           make vet
-          make build-all
+          make build-all VERSION="${GITHUB_REF_NAME}"
 
       - name: Generate SHA-256 checksums
         run: |

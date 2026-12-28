@@ -26,6 +26,8 @@ import (
 	"github.com/tech-house-blr/iomux/internal/model"
 	"github.com/tech-house-blr/iomux/internal/persist"
 	"github.com/tech-house-blr/iomux/internal/probe"
+	"github.com/tech-house-blr/iomux/internal/updater"
+	"github.com/tech-house-blr/iomux/internal/version"
 )
 
 type activeTab int
@@ -62,41 +64,51 @@ type App struct {
 	loadErr             string
 	toastMsg            string
 
-	tab             activeTab
-	scrollList      widget.List
-	btnRefresh      widget.Clickable
-	btnExport       widget.Clickable
-	btnTabOver      widget.Clickable
-	btnTabGPUs      widget.Clickable
-	btnTabIOMMU     widget.Clickable
-	btnTabVMs       widget.Clickable
-	btnTabSettings  widget.Clickable
-	btnIOMMUOn      widget.Clickable
-	btnIOMMUOff     widget.Clickable
-	btnIOMMUConfirm widget.Clickable
-	btnIOMMUCancel  widget.Clickable
-	gpuSwitchBtns   []widget.Clickable
-	btnGPUConfirm   widget.Clickable
-	btnGPUCancel    widget.Clickable
-	selectedVM      int
-	vmRowClicks     []widget.Clickable
-	vmExpandAnim    []float32
-	vmLastAnim      time.Time
-	vmPCIBtns       []widget.Clickable
-	vmPCIBusy       bool
-	vmPCIBusyGPU    int
-	vmPCIMsg        string
-	vmPCIErr        bool
-	persistStatus   persist.Status
-	persistBusy     bool
-	persistMsg      string
-	persistErr      bool
-	btnAppMenu      widget.Clickable
-	btnAutostart    widget.Clickable
+	tab              activeTab
+	scrollList       widget.List
+	btnRefresh       widget.Clickable
+	btnExport        widget.Clickable
+	btnTabOver       widget.Clickable
+	btnTabGPUs       widget.Clickable
+	btnTabIOMMU      widget.Clickable
+	btnTabVMs        widget.Clickable
+	btnTabSettings   widget.Clickable
+	btnIOMMUOn       widget.Clickable
+	btnIOMMUOff      widget.Clickable
+	btnIOMMUConfirm  widget.Clickable
+	btnIOMMUCancel   widget.Clickable
+	gpuSwitchBtns    []widget.Clickable
+	btnGPUConfirm    widget.Clickable
+	btnGPUCancel     widget.Clickable
+	selectedVM       int
+	vmRowClicks      []widget.Clickable
+	vmExpandAnim     []float32
+	vmLastAnim       time.Time
+	vmPCIBtns        []widget.Clickable
+	vmPCIBusy        bool
+	vmPCIBusyGPU     int
+	vmPCIMsg         string
+	vmPCIErr         bool
+	persistStatus    persist.Status
+	persistBusy      bool
+	persistMsg       string
+	persistErr       bool
+	btnAppMenu       widget.Clickable
+	btnAutostart     widget.Clickable
+	updateCfg        updater.Config
+	updateChecking   bool
+	updateApplying   bool
+	updateResult     *updater.CheckResult
+	updateMsg        string
+	updateErr        bool
+	btnCheckUpdate   widget.Clickable
+	btnInstallUpdate widget.Clickable
+	btnDismissUpdate widget.Clickable
+	btnAutoUpdate    widget.Clickable
 }
 
 // NewApp creates the native Gio application controller.
-func NewApp(w *app.Window) *App {
+func NewApp(w *app.Window, startupVerify updater.StartupVerifyResult) *App {
 	a := &App{
 		window:           w,
 		theme:            newDarkTheme(),
@@ -106,6 +118,12 @@ func NewApp(w *app.Window) *App {
 		gpuSwitchingIdx:  -1,
 		pendingSwitchGPU: -1,
 		vmPCIBusyGPU:     -1,
+		updateCfg:        updater.LoadConfig(),
+	}
+	if startupVerify.Message != "" {
+		a.updateMsg = startupVerify.Message
+		a.updateErr = startupVerify.Status != "verified"
+		a.toastMsg = startupVerify.Message
 	}
 	a.scrollList.Axis = layout.Vertical
 	return a
@@ -114,6 +132,9 @@ func NewApp(w *app.Window) *App {
 // Run starts the window event loop and runs the initial hardware audit.
 func (a *App) Run() error {
 	a.triggerAudit()
+	if a.updateCfg.AutoCheckOnStartup {
+		a.checkForUpdates(true)
+	}
 
 	var ops op.Ops
 	for {
@@ -547,6 +568,22 @@ func (a *App) handleClicks(gtx layout.Context) {
 	}
 	if a.btnAutostart.Clicked(gtx) {
 		a.toggleAutostart()
+	}
+	if a.btnCheckUpdate.Clicked(gtx) {
+		a.checkForUpdates(false)
+	}
+	if a.btnInstallUpdate.Clicked(gtx) {
+		a.installPendingUpdate()
+	}
+	if a.btnDismissUpdate.Clicked(gtx) {
+		a.mu.Lock()
+		a.updateResult = nil
+		a.updateMsg = ""
+		a.updateErr = false
+		a.mu.Unlock()
+	}
+	if a.btnAutoUpdate.Clicked(gtx) {
+		a.toggleAutoUpdate()
 	}
 
 	a.mu.RLock()
@@ -2853,15 +2890,315 @@ func (a *App) toggleAutostart() {
 	}()
 }
 
+func (a *App) checkForUpdates(silent bool) {
+	a.mu.Lock()
+	if a.updateChecking || a.updateApplying {
+		a.mu.Unlock()
+		return
+	}
+	a.updateChecking = true
+	if !silent {
+		a.updateMsg = ""
+		a.updateErr = false
+	}
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		res, err := updater.Check(ctx, updater.NewDefaultSource(), version.Current())
+		a.mu.Lock()
+		a.updateChecking = false
+		if err != nil {
+			if !silent {
+				a.updateMsg = "Update check failed: " + err.Error()
+				a.updateErr = true
+			}
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+		resCopy := res
+		a.updateResult = &resCopy
+		if res.UpdateAvailable {
+			a.updateMsg = fmt.Sprintf("Version %s is available (%s verified).", res.LatestVersion, res.DigestSource)
+			a.updateErr = false
+			if silent {
+				a.toastMsg = fmt.Sprintf("Update %s available in Settings", res.LatestVersion)
+			}
+		} else if !silent {
+			a.updateMsg = fmt.Sprintf("IOMux %s is up to date (latest release: %s).", res.CurrentVersion, res.LatestVersion)
+			a.updateErr = false
+		}
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+	}()
+}
+
+func (a *App) installPendingUpdate() {
+	a.mu.Lock()
+	if a.updateApplying || a.updateChecking || a.updateResult == nil {
+		a.mu.Unlock()
+		return
+	}
+	res := *a.updateResult
+	a.updateApplying = true
+	a.updateMsg = fmt.Sprintf("Downloading and verifying %s...", res.LatestVersion)
+	a.updateErr = false
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		err := updater.ApplyAndRestart(ctx, res)
+		if err != nil {
+			a.mu.Lock()
+			a.updateApplying = false
+			a.updateMsg = "Update failed: " + err.Error()
+			a.updateErr = true
+			a.mu.Unlock()
+			if a.window != nil {
+				a.window.Invalidate()
+			}
+			return
+		}
+		// New verified binary has been spawned; exit cleanly so it takes over.
+		os.Exit(0)
+	}()
+}
+
+func (a *App) toggleAutoUpdate() {
+	a.mu.Lock()
+	next := a.updateCfg
+	next.AutoCheckOnStartup = !next.AutoCheckOnStartup
+	if err := updater.SaveConfig(next); err != nil {
+		a.updateMsg = "Could not save update preference: " + err.Error()
+		a.updateErr = true
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+		return
+	}
+	a.updateCfg = next
+	if next.AutoCheckOnStartup {
+		a.updateMsg = "Enabled automatic update checks on startup."
+	} else {
+		a.updateMsg = "Disabled automatic update checks on startup."
+	}
+	a.updateErr = false
+	a.mu.Unlock()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+}
+
 func (a *App) settingsSections(rep *model.SystemReport) []layout.Widget {
 	a.mu.RLock()
 	pst := a.persistStatus
 	busy := a.persistBusy
 	msg := a.persistMsg
 	isErr := a.persistErr
+	updCfg := a.updateCfg
+	updChecking := a.updateChecking
+	updApplying := a.updateApplying
+	updRes := a.updateResult
+	updMsg := a.updateMsg
+	updErr := a.updateErr
 	a.mu.RUnlock()
 
 	var items []layout.Widget
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, "Software Updates (OTA)")
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+			curVer := version.Current()
+			updStatus := "Version " + curVer
+			updDot := Palette.StatusNeutral
+			checkLbl := "Check for Updates"
+			if updChecking {
+				updStatus = "Checking..."
+				checkLbl = "Checking..."
+			} else if updApplying {
+				updStatus = "Updating..."
+				checkLbl = "Updating..."
+			} else if updRes != nil && updRes.UpdateAvailable {
+				updStatus = updRes.LatestVersion + " Available"
+				updDot = Palette.StatusAmber
+			} else if updRes != nil {
+				updStatus = "Up to Date"
+				updDot = Palette.StatusGreen
+			}
+
+			autoUpdStatus := "Disabled"
+			autoUpdDot := Palette.StatusNeutral
+			autoUpdLbl := "Enable"
+			if updCfg.AutoCheckOnStartup {
+				autoUpdStatus = "Enabled"
+				autoUpdDot = Palette.StatusGreen
+				autoUpdLbl = "Disable"
+			}
+
+			rows := []layout.FlexChild{
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return iconBox(gtx, assets.IconAppLogo, unit.Dp(36))
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												l := material.Body1(a.theme, "IOMux Release Updates")
+												l.TextSize = unit.Sp(13)
+												l.Font.Weight = font.SemiBold
+												l.Color = Palette.TextPrimary
+												return l.Layout(gtx)
+											}),
+											layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return pillBadge(gtx, a.theme, curVer, Palette.TextMuted, Palette.SurfaceHover, Palette.Border)
+											}),
+										)
+									}),
+									layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, "Checks GitHub Releases, verifies SHA256 fingerprint before and after restart, and rolls back on mismatch.")
+										l.TextSize = unit.Sp(11)
+										l.Color = Palette.TextMuted
+										return l.Layout(gtx)
+									}),
+								)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return statusLabel(gtx, a.theme, updStatus, updDot)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return flatButton(gtx, a.theme, &a.btnCheckUpdate, checkLbl, false)
+							}),
+						)
+					})
+				}),
+			}
+
+			if updRes != nil && updRes.UpdateAvailable && !updApplying {
+				fp := updRes.ExpectedSHA256
+				if len(fp) > 16 {
+					fp = fp[:16] + "..."
+				}
+				sizeMB := float64(updRes.BinaryAsset.Size) / (1024 * 1024)
+				detail := fmt.Sprintf("Ready to install %s (%s · %.1f MiB · SHA256 %s via %s). App will restart and verify its fingerprint.",
+					updRes.LatestVersion, updRes.BinaryAsset.Name, sizeMB, fp, updRes.DigestSource)
+				rows = append(rows,
+					layout.Rigid(divider),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									l := material.Body2(a.theme, detail)
+									l.TextSize = unit.Sp(11.5)
+									l.Color = Palette.StatusAmber
+									return l.Layout(gtx)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return flatButton(gtx, a.theme, &a.btnInstallUpdate, "Install & Restart", true)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return flatButton(gtx, a.theme, &a.btnDismissUpdate, "Dismiss", false)
+								}),
+							)
+						})
+					}),
+				)
+			}
+
+			rows = append(rows,
+				layout.Rigid(divider),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return iconBox(gtx, assets.IconVBS, unit.Dp(36))
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body1(a.theme, "Check for Updates on Startup")
+										l.TextSize = unit.Sp(13)
+										l.Font.Weight = font.SemiBold
+										l.Color = Palette.TextPrimary
+										return l.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, "Automatically check GitHub Releases for newer versions whenever IOMux starts.")
+										l.TextSize = unit.Sp(11)
+										l.Color = Palette.TextMuted
+										return l.Layout(gtx)
+									}),
+								)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return statusLabel(gtx, a.theme, autoUpdStatus, autoUpdDot)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return flatButton(gtx, a.theme, &a.btnAutoUpdate, autoUpdLbl, false)
+							}),
+						)
+					})
+				}),
+			)
+
+			if updMsg != "" {
+				uCol := Palette.StatusGreen
+				if updErr {
+					uCol = Palette.StatusRed
+				} else if updRes != nil && updRes.UpdateAvailable {
+					uCol = Palette.StatusAmber
+				}
+				rows = append(rows,
+					layout.Rigid(divider),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							l := material.Body2(a.theme, updMsg)
+							l.TextSize = unit.Sp(11.5)
+							l.Color = uCol
+							return l.Layout(gtx)
+						})
+					}),
+				)
+			}
+
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return layout.Spacer{Height: unit.Dp(8)}.Layout(gtx)
+	})
 
 	items = append(items, func(gtx layout.Context) layout.Dimensions {
 		return sectionHeading(gtx, a.theme, "System Persistence & Startup")
