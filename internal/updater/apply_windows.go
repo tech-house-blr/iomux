@@ -14,22 +14,22 @@ import (
 	"github.com/tech-house-blr/iomux/internal/version"
 )
 
-// ApplyAndRestart downloads, verifies, and swaps the running Windows binary
-// using rename-aside (Windows allows renaming a running .exe), then launches
-// the updated binary. On success, the caller should exit promptly.
-func ApplyAndRestart(ctx context.Context, res CheckResult) error {
+// Apply downloads, verifies, and swaps the running Windows binary using
+// rename-aside without restarting yet. Call Restart(exePath) when the user
+// confirms they want to restart.
+func Apply(ctx context.Context, res CheckResult) (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("locate running binary: %w", err)
+		return "", fmt.Errorf("locate running binary: %w", err)
 	}
 	if st, err := os.Lstat(exe); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-		return fmt.Errorf("cannot safely update non-regular executable: %s", exe)
+		return "", fmt.Errorf("cannot safely update non-regular executable: %s", exe)
 	}
 
 	dir := filepath.Dir(exe)
 	stagedPath, actualSHA, err := DownloadAndVerify(ctx, dir, res)
 	if err != nil {
-		return err
+		return "", err
 	}
 	cleanupStaged := true
 	defer func() {
@@ -43,7 +43,7 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 
 	pPath, err := pendingPath()
 	if err != nil {
-		return err
+		return "", err
 	}
 	pending := PendingUpdate{
 		ExpectedVersion: res.LatestVersion,
@@ -54,27 +54,44 @@ func ApplyAndRestart(ctx context.Context, res CheckResult) error {
 		Timestamp:       time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := savePendingUpdateAt(pPath, pending); err != nil {
-		return fmt.Errorf("save pending update state: %w", err)
+		return "", fmt.Errorf("save pending update state: %w", err)
 	}
 
 	if err := os.Rename(exe, backupPath); err != nil {
 		_ = os.Remove(pPath)
-		return fmt.Errorf("move current binary aside: %w", err)
+		return "", fmt.Errorf("move current binary aside: %w", err)
 	}
 	if err := renameWithRetry(stagedPath, exe, 5, 120*time.Millisecond); err != nil {
 		_ = os.Rename(backupPath, exe)
 		_ = os.Remove(pPath)
-		return fmt.Errorf("install updated binary: %w", err)
+		return "", fmt.Errorf("install updated binary: %w", err)
 	}
 	cleanupStaged = false
 
-	if err := relaunchBinary(exe); err != nil {
-		_ = os.Remove(exe)
-		_ = os.Rename(backupPath, exe)
-		_ = os.Remove(pPath)
+	return exe, nil
+}
+
+// Restart launches the updated binary at exePath, rolling back if launch fails.
+func Restart(exePath string) error {
+	if err := relaunchBinary(exePath); err != nil {
+		backupPath := exePath + ".prev"
+		_ = os.Remove(exePath)
+		_ = os.Rename(backupPath, exePath)
+		if pPath, perr := pendingPath(); perr == nil {
+			_ = os.Remove(pPath)
+		}
 		return fmt.Errorf("relaunch updated binary (rolled back): %w", err)
 	}
 	return nil
+}
+
+// ApplyAndRestart installs the update and immediately launches the new binary.
+func ApplyAndRestart(ctx context.Context, res CheckResult) error {
+	exe, err := Apply(ctx, res)
+	if err != nil {
+		return err
+	}
+	return Restart(exe)
 }
 
 func relaunchBinary(exe string) error {

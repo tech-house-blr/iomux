@@ -41,7 +41,7 @@ func main() {
 	go func() {
 		w := new(app.Window)
 		w.Option(
-			app.Title("IOMux Control Center"),
+			app.Title("IOMux "+version.Current()),
 			app.Size(unit.Dp(1240), unit.Dp(860)),
 			app.MinSize(unit.Dp(960), unit.Dp(640)),
 		)
