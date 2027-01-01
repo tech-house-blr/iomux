@@ -84,7 +84,11 @@ func probePlatform(ctx context.Context) (*model.SystemReport, error) {
 		}
 		vbsInfo.SecurityServicesConfigured = decodeDeviceGuardServices(dg.SecurityServicesConfigured)
 		vbsInfo.SecurityServicesRunning = decodeDeviceGuardServices(dg.SecurityServicesRunning)
+		vbsInfo.AvailableSecurityProperties = decodeAvailableSecurityProperties(dg.AvailableSecurityProperties)
 		for _, prop := range dg.AvailableSecurityProperties {
+			if prop == 2 && (hostInfo.SecureBootState == "" || hostInfo.SecureBootState == "Unavailable") {
+				hostInfo.SecureBootState = "Enabled"
+			}
 			if prop == 3 {
 				vbsInfo.DMAProtectionAvailable = true
 				cpuInfo.IOMMUAvailable = true
@@ -526,6 +530,8 @@ func decodeDeviceGuardServices(codes []int) []string {
 	var out []string
 	for _, c := range codes {
 		switch c {
+		case 0:
+			continue
 		case 1:
 			out = append(out, "Credential Guard")
 		case 2:
@@ -535,9 +541,9 @@ func decodeDeviceGuardServices(codes []int) []string {
 		case 4:
 			out = append(out, "SMM Firmware Measurement")
 		case 5:
-			out = append(out, "Kernel-mode Hardware-enforced Stack Protection")
+			out = append(out, "Kernel Mode Hardware Enforced Stack Protection")
 		case 6:
-			out = append(out, "Hypervisor-Enforced Paging Translation")
+			out = append(out, "Hypervisor Enforced Paging Translation")
 		default:
 			out = append(out, fmt.Sprintf("Service #%d", c))
 		}
@@ -696,4 +702,34 @@ func probeWindowsDisplayMux(gpus []model.GPUDevice, ps *psBatchPayload, procs ma
 
 func gHasWDDM31(w string) bool {
 	return w == "WDDM 3.1" || w == "WDDM 3.2+"
+}
+
+func decodeAvailableSecurityProperties(codes []int) []string {
+	var out []string
+	seen := make(map[int]bool, len(codes))
+	for _, c := range codes {
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		switch c {
+		case 1:
+			out = append(out, "Base Virtualization Support")
+		case 2:
+			out = append(out, "Secure Boot")
+		case 3:
+			out = append(out, "DMA Protection (IOMMU)")
+		case 4:
+			out = append(out, "Secure Memory Overwrite")
+		case 5:
+			out = append(out, "UEFI Code Readonly")
+		case 6:
+			out = append(out, "SMM Security Mitigations")
+		case 7:
+			out = append(out, "Mode Based Execution Control (MBEC)")
+		case 8:
+			out = append(out, "APIC Virtualization")
+		}
+	}
+	return out
 }

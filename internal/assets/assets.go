@@ -29,6 +29,8 @@ const (
 	IconGPUNVIDIA  IconKey = "gpu_nvidia.png"
 	IconGPUAMD     IconKey = "gpu_amd.png"
 	IconGPUIntel   IconKey = "gpu_intel.png"
+	IconDMA        IconKey = "feat_dma.png"
+	IconUEFI       IconKey = "feat_uefi.png"
 )
 
 var (

@@ -41,6 +41,7 @@ type HostInfo struct {
 	IsServerSKU       bool   `json:"is_server_sku"`
 	IsElevated        bool   `json:"is_elevated"`
 	FirmwareType      string `json:"firmware_type,omitempty"`
+	SecureBootState   string `json:"secure_boot_state,omitempty"`
 	BootManager       string `json:"boot_manager,omitempty"`
 	BootManagerConfig string `json:"boot_manager_config,omitempty"`
 }
@@ -90,13 +91,14 @@ type HypervisorControlSummary struct {
 
 // VBSInfo tracks Windows Virtualization-Based Security (Core Isolation / HVCI).
 type VBSInfo struct {
-	StatusCode                 int      `json:"status_code"` // 0=Off, 1=Enabled(NotRunning), 2=Running, -1=Unknown
-	StatusLabel                string   `json:"status_label"`
-	SecurityServicesConfigured []string `json:"security_services_configured,omitempty"`
-	SecurityServicesRunning    []string `json:"security_services_running,omitempty"`
-	DMAProtectionAvailable     bool     `json:"dma_protection_available"`
-	RegistryEnabled            bool     `json:"registry_enabled"`
-	HVCIEnabled                bool     `json:"hvci_enabled"`
+	StatusCode                  int      `json:"status_code"` // 0=Off, 1=Enabled(NotRunning), 2=Running, -1=Unknown
+	StatusLabel                 string   `json:"status_label"`
+	SecurityServicesConfigured  []string `json:"security_services_configured,omitempty"`
+	SecurityServicesRunning     []string `json:"security_services_running,omitempty"`
+	AvailableSecurityProperties []string `json:"available_security_properties,omitempty"`
+	DMAProtectionAvailable      bool     `json:"dma_protection_available"`
+	RegistryEnabled             bool     `json:"registry_enabled"`
+	HVCIEnabled                 bool     `json:"hvci_enabled"`
 }
 
 // OptionalFeature tracks Windows virtualization-related optional features.
