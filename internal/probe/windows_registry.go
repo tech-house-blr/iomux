@@ -74,8 +74,25 @@ func probeWindowsHostInfo() model.HostInfo {
 		strings.Contains(strings.ToLower(editionID), "server")
 	info.BootManager = "Windows Boot Manager"
 	info.BootManagerConfig = "BCD Store"
+	info.SecureBootState = probeRegistrySecureBoot()
 
 	return info
+}
+
+func probeRegistrySecureBoot() string {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\SecureBoot\State`, registry.QUERY_VALUE)
+	if err != nil {
+		return "Unavailable"
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue("UEFISecureBootEnabled")
+	if err != nil {
+		return "Unavailable"
+	}
+	if v != 0 {
+		return "Enabled"
+	}
+	return "Disabled"
 }
 
 func isProcessElevated() bool {

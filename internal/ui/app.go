@@ -990,7 +990,11 @@ func (a *App) layoutTabs(gtx layout.Context, rep *model.SystemReport) layout.Dim
 			}),
 			layout.Rigid(layout.Spacer{Width: unit.Dp(22)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return tabItem(gtx, a.theme, &a.btnTabIOMMU, "IOMMU", a.tab == tabIOMMU)
+				iommuTabLbl := "IOMMU"
+				if rep != nil && strings.EqualFold(rep.Host.OS, "windows") {
+					iommuTabLbl = "Virt & DMA"
+				}
+				return tabItem(gtx, a.theme, &a.btnTabIOMMU, iommuTabLbl, a.tab == tabIOMMU)
 			}),
 			layout.Rigid(layout.Spacer{Width: unit.Dp(22)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -2004,12 +2008,16 @@ func (a *App) layoutGPUCard(gtx layout.Context, g model.GPUDevice) layout.Dimens
 }
 
 func (a *App) iommuSections(rep *model.SystemReport) []layout.Widget {
+	if strings.EqualFold(rep.Host.OS, "windows") {
+		return a.windowsVirtDMASections(rep)
+	}
+
 	var items []layout.Widget
 
 	if !rep.IOMMU.Applicable {
 		items = append(items, func(gtx layout.Context) layout.Dimensions {
 			return panel(gtx, layout.UniformInset(unit.Dp(18)), func(gtx layout.Context) layout.Dimensions {
-				l := material.Body2(a.theme, "Bootloader IOMMU kernel configuration applies to Linux hosts. On Windows, enable Intel VT d or AMD IOMMU in UEFI BIOS.")
+				l := material.Body2(a.theme, "Bootloader IOMMU kernel configuration applies to Linux hosts. Enable Intel VT d or AMD IOMMU in UEFI BIOS.")
 				l.Color = Palette.TextMuted
 				return l.Layout(gtx)
 			})
@@ -2321,6 +2329,468 @@ func (a *App) layoutKernelIOMMURow(gtx layout.Context, k model.KernelBootEntry) 
 			layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return statusLabel(gtx, a.theme, k.IOMMUStatus, stCol)
+			}),
+		)
+	})
+}
+
+type windowsVirtRow struct {
+	icon     assets.IconKey
+	title    string
+	subtitle string
+	status   string
+	color    color.NRGBA
+}
+
+func (a *App) windowsVirtDMASections(rep *model.SystemReport) []layout.Widget {
+	var items []layout.Widget
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return a.layoutWindowsVirtDMACard(gtx, rep)
+	})
+
+	vbs := rep.Control.VBS
+	isGuest := rep.Control.ControllerID == "nested"
+
+	// Hardware Virtualization & DMA Protection checks
+	cpuTech := strings.ReplaceAll(rep.CPU.VirtualizationTech, "-", " ")
+	if cpuTech == "" {
+		cpuTech = "CPU Hardware Virtualization"
+	}
+	cpuStatus := "Not Detected"
+	cpuCol := Palette.StatusAmber
+	cpuSub := "Enable Intel VT x or AMD V (SVM) in UEFI BIOS for Hyper V and WSL 2."
+	if rep.CPU.VirtualizationCapable {
+		cpuStatus = "Supported"
+		cpuCol = Palette.StatusGreen
+		cpuSub = "Hardware virtualization extensions detected on " + strings.ReplaceAll(rep.CPU.BrandName, "-", " ") + "."
+	}
+	if rep.CPUID.HypervisorPresent && rep.CPUID.HyperVRootPartition {
+		cpuStatus = "Active"
+		cpuCol = Palette.StatusGreen
+		cpuSub = "Hyper V root partition owns hardware virtualization extensions."
+	} else if isGuest {
+		cpuStatus = "Guest VM"
+		cpuCol = Palette.StatusAmber
+		cpuSub = fmt.Sprintf("Running inside a virtual machine (%s). Enable nested virtualization on the host if needed.", strings.TrimSpace(rep.CPUID.VendorID))
+	}
+
+	dmaStatus := "Not Reported"
+	dmaCol := Palette.StatusAmber
+	dmaSub := strings.ReplaceAll(rep.CPU.IOMMUDetail, "-", " ")
+	if vbs.DMAProtectionAvailable || rep.CPU.IOMMUAvailable {
+		dmaStatus = "Active"
+		dmaCol = Palette.StatusGreen
+		if dmaSub == "" {
+			dmaSub = "Kernel DMA Protection (IOMMU) is active via Win32_DeviceGuard."
+		}
+	} else if isGuest {
+		dmaStatus = "Host Managed"
+		dmaCol = Palette.StatusNeutral
+		dmaSub = "PCIe IOMMU isolation is managed by the bare metal hypervisor host."
+	}
+
+	vbsStatus := strings.ReplaceAll(vbs.StatusLabel, "-", " ")
+	if vbsStatus == "" {
+		vbsStatus = "Unknown"
+	}
+	vbsCol := Palette.StatusNeutral
+	switch vbs.StatusCode {
+	case 2:
+		vbsCol = Palette.StatusGreen
+	case 1:
+		vbsCol = Palette.StatusAmber
+	}
+	vbsSub := "Core Isolation / Virtualization Based Security is off."
+	if len(vbs.SecurityServicesRunning) > 0 {
+		vbsSub = "Running services: " + strings.ReplaceAll(strings.Join(vbs.SecurityServicesRunning, ", "), "-", " ")
+	} else if len(vbs.SecurityServicesConfigured) > 0 {
+		vbsSub = "Configured services: " + strings.ReplaceAll(strings.Join(vbs.SecurityServicesConfigured, ", "), "-", " ")
+	} else if vbs.StatusCode == 2 {
+		vbsSub = "VBS is active and protecting kernel memory."
+	} else if vbs.RegistryEnabled {
+		vbsSub = "Enabled in Registry (reboot or compatible firmware required)."
+	}
+
+	hvciRunning := false
+	for _, svc := range vbs.SecurityServicesRunning {
+		if strings.Contains(strings.ToLower(svc), "hvci") || strings.Contains(strings.ToLower(svc), "code integrity") {
+			hvciRunning = true
+			break
+		}
+	}
+	hvciStatus := "Disabled"
+	hvciCol := Palette.StatusNeutral
+	hvciSub := "Hypervisor protected Code Integrity (Memory Integrity) is disabled."
+	if hvciRunning {
+		hvciStatus = "Running"
+		hvciCol = Palette.StatusGreen
+		hvciSub = "Hypervisor protected Code Integrity is actively enforcing signed kernel pages."
+	} else if vbs.HVCIEnabled {
+		hvciStatus = "Configured"
+		hvciCol = Palette.StatusAmber
+		hvciSub = "Memory Integrity is enabled in Registry but not currently running."
+	}
+
+	fw := rep.Host.FirmwareType
+	if fw == "" {
+		fw = "Unknown"
+	}
+	sb := rep.Host.SecureBootState
+	if sb == "" {
+		sb = "Unavailable"
+	}
+	sbStatus := "Secure Boot " + sb
+	sbCol := Palette.StatusNeutral
+	switch sb {
+	case "Enabled":
+		sbCol = Palette.StatusGreen
+	case "Disabled":
+		sbCol = Palette.StatusAmber
+	}
+	sbSub := fmt.Sprintf("Firmware: %s · Boot Manager: %s", fw, rep.Host.BootManager)
+
+	cpuidStatus := "Bare Metal"
+	cpuidCol := Palette.StatusNeutral
+	cpuidSub := "No Ring 1 hypervisor active; Windows has direct bare metal hardware access."
+	if rep.CPUID.HypervisorPresent {
+		vendor := strings.TrimSpace(rep.CPUID.VendorID)
+		if vendor == "" {
+			vendor = "Unknown"
+		}
+		cpuidStatus = "Active"
+		cpuidCol = Palette.StatusGreen
+		if isGuest {
+			cpuidCol = Palette.StatusAmber
+			cpuidSub = fmt.Sprintf("CPUID hypervisor bit set (%s). Windows is running as a guest VM.", vendor)
+		} else {
+			cpuidSub = fmt.Sprintf("CPUID hypervisor bit set (%s). Ring 1 virtualization layer is active.", vendor)
+		}
+	}
+
+	cpuIcon := assets.IconBareMetal
+	if strings.EqualFold(rep.CPU.Vendor, "GenuineIntel") {
+		cpuIcon = assets.IconGPUIntel
+	} else if strings.EqualFold(rep.CPU.Vendor, "AuthenticAMD") {
+		cpuIcon = assets.IconGPUAMD
+	}
+	cpuidIcon := assets.IconBareMetal
+	if rep.CPUID.HypervisorPresent && rep.CPUID.HyperVRootPartition {
+		cpuidIcon = assets.IconHyperV
+	}
+
+	checks := []windowsVirtRow{
+		{icon: cpuIcon, title: cpuTech, subtitle: cpuSub, status: cpuStatus, color: cpuCol},
+		{icon: assets.IconDMA, title: "Kernel DMA Protection (IOMMU)", subtitle: dmaSub, status: dmaStatus, color: dmaCol},
+		{icon: assets.IconVBS, title: "Virtualization Based Security (VBS)", subtitle: vbsSub, status: vbsStatus, color: vbsCol},
+		{icon: assets.IconHyperV, title: "Memory Integrity (HVCI)", subtitle: hvciSub, status: hvciStatus, color: hvciCol},
+		{icon: assets.IconUEFI, title: "UEFI Firmware & Secure Boot", subtitle: sbSub, status: sbStatus, color: sbCol},
+		{icon: cpuidIcon, title: "Ring 1 Hypervisor (CPUID)", subtitle: cpuidSub, status: cpuidStatus, color: cpuidCol},
+	}
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, "Hardware Virtualization & DMA Protection")
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+			var rows []layout.FlexChild
+			for i, c := range checks {
+				row := c
+				if i > 0 {
+					rows = append(rows, layout.Rigid(divider))
+				}
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutWindowsVirtCheckRow(gtx, row)
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+
+	// Hardware Security Properties (Win32_DeviceGuard) breakdown
+	availSet := make(map[string]bool, len(vbs.AvailableSecurityProperties))
+	for _, prop := range vbs.AvailableSecurityProperties {
+		availSet[prop] = true
+	}
+	type secPropSpec struct {
+		name string
+		desc string
+		icon assets.IconKey
+	}
+	allSecProps := []secPropSpec{
+		{name: "Base Virtualization Support", desc: "CPU virtualization extensions (VT x / AMD V) and Second Level Address Translation (SLAT).", icon: cpuIcon},
+		{name: "Secure Boot", desc: "Cryptographic UEFI firmware verification of the Windows boot chain.", icon: assets.IconUEFI},
+		{name: "DMA Protection (IOMMU)", desc: "Hardware PCIe DMA remapping preventing unauthorized device memory access.", icon: assets.IconDMA},
+		{name: "Secure Memory Overwrite", desc: "Firmware Memory Overwrite Request (MOR) clearing RAM across warm reboots.", icon: assets.IconBareMetal},
+		{name: "UEFI Code Readonly", desc: "Locks UEFI runtime services executable memory pages as read only.", icon: assets.IconUEFI},
+		{name: "SMM Security Mitigations", desc: "System Management Mode firmware isolation and memory protection.", icon: assets.IconUEFI},
+		{name: "Mode Based Execution Control (MBEC)", desc: "Hardware page execution control accelerating Hypervisor protected Code Integrity.", icon: assets.IconBareMetal},
+		{name: "APIC Virtualization", desc: "Hardware interrupt controller virtualization acceleration (Intel APICv / AMD AVIC).", icon: assets.IconBareMetal},
+	}
+
+	var propRows []windowsVirtRow
+	for _, sp := range allSecProps {
+		if availSet[sp.name] {
+			propRows = append(propRows, windowsVirtRow{
+				icon:     sp.icon,
+				title:    sp.name,
+				subtitle: sp.desc,
+				status:   "Available",
+				color:    Palette.StatusGreen,
+			})
+		}
+	}
+	for _, sp := range allSecProps {
+		if !availSet[sp.name] {
+			propRows = append(propRows, windowsVirtRow{
+				icon:     sp.icon,
+				title:    sp.name,
+				subtitle: sp.desc,
+				status:   "Not Available",
+				color:    Palette.StatusNeutral,
+			})
+		}
+	}
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, fmt.Sprintf("Hardware Security Properties (%d / %d Available)", len(vbs.AvailableSecurityProperties), len(allSecProps)))
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+			var rows []layout.FlexChild
+			for i, p := range propRows {
+				row := p
+				if i > 0 {
+					rows = append(rows, layout.Rigid(divider))
+				}
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutWindowsVirtCheckRow(gtx, row)
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+
+	// Windows Optional Features table
+	feats := rep.Control.OptionalFeatures
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return sectionHeading(gtx, a.theme, fmt.Sprintf("Windows Virtualization Features (%d)", len(feats)))
+	})
+
+	items = append(items, func(gtx layout.Context) layout.Dimensions {
+		return panel(gtx, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(16), Right: unit.Dp(16)}, func(gtx layout.Context) layout.Dimensions {
+			if len(feats) == 0 {
+				return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					l := material.Body2(a.theme, "No Windows virtualization optional features reported by WMI (Win32_OptionalFeature).")
+					l.Color = Palette.TextMuted
+					return l.Layout(gtx)
+				})
+			}
+
+			var rows []layout.FlexChild
+			for i, f := range feats {
+				feat := f
+				if i > 0 {
+					rows = append(rows, layout.Rigid(divider))
+				}
+				stCol := Palette.StatusNeutral
+				if strings.EqualFold(feat.State, "Enabled") {
+					stCol = Palette.StatusGreen
+				}
+				row := windowsVirtRow{
+					icon:     assets.IconHyperV,
+					title:    strings.ReplaceAll(feat.DisplayName, "-", " "),
+					subtitle: "Feature ID: " + feat.Name,
+					status:   feat.State,
+					color:    stCol,
+				}
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutWindowsVirtCheckRow(gtx, row)
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+
+	return items
+}
+
+func (a *App) layoutWindowsVirtDMACard(gtx layout.Context, rep *model.SystemReport) layout.Dimensions {
+	vbs := rep.Control.VBS
+	isGuest := rep.Control.ControllerID == "nested"
+
+	badgeText := "BIOS Virt Ready"
+	badgeCol := Palette.StatusGreen
+	summary := "Hardware virtualization is available on this Windows host. Enable Hyper V or Virtual Machine Platform for WSL 2 and GPU P."
+
+	switch {
+	case isGuest:
+		vendor := strings.TrimSpace(rep.CPUID.VendorID)
+		if vendor == "" {
+			vendor = "Hypervisor"
+		}
+		badgeText = "Guest VM (" + vendor + ")"
+		badgeCol = Palette.StatusAmber
+		summary = "Windows is running inside a virtual machine. IOMMU / PCIe passthrough is controlled by the bare metal host; nested virtualization and VBS depend on host VM settings."
+	case vbs.DMAProtectionAvailable && vbs.StatusCode == 2:
+		badgeText = "DMA & VBS Active"
+		badgeCol = Palette.StatusGreen
+		summary = "Kernel DMA Protection (IOMMU) and Virtualization Based Security are active on this Windows host."
+	case vbs.DMAProtectionAvailable:
+		badgeText = "DMA Protection Active"
+		badgeCol = Palette.StatusGreen
+		summary = "Kernel DMA Protection (IOMMU / VT d / AMD Vi) is active and reported by Windows Device Guard."
+	case rep.CPUID.HypervisorPresent && rep.CPUID.HyperVRootPartition:
+		badgeText = "Hyper V Active"
+		badgeCol = Palette.StatusGreen
+		summary = "Windows Hyper V Ring 1 hypervisor is active for WSL 2, GPU P, and Hyper V virtual machines."
+	case !rep.CPU.VirtualizationCapable:
+		badgeText = "Check UEFI BIOS"
+		badgeCol = Palette.StatusAmber
+		summary = "Hardware virtualization extensions were not detected. Enable Intel VT x / VT d or AMD V / IOMMU in UEFI BIOS."
+	}
+
+	if !rep.Host.IsElevated {
+		summary += " Launch as Administrator to inspect BCD hypervisorlaunchtype and live Hyper V VMs."
+	}
+
+	platform := "Intel VT d & DMA Protection"
+	if strings.EqualFold(rep.CPU.Vendor, "AuthenticAMD") {
+		platform = "AMD Vi & DMA Protection"
+	}
+	title := platform + " · " + rep.Host.BootManager
+
+	dmaKV := "Not Reported"
+	if vbs.DMAProtectionAvailable || rep.CPU.IOMMUAvailable {
+		dmaKV = "Active (IOMMU)"
+	} else if isGuest {
+		dmaKV = "Host Managed"
+	}
+
+	vbsKV := strings.ReplaceAll(vbs.StatusLabel, "-", " ")
+	if vbsKV == "" {
+		vbsKV = "Unknown"
+	}
+
+	fw := rep.Host.FirmwareType
+	if fw == "" {
+		fw = "Unknown"
+	}
+	sb := rep.Host.SecureBootState
+	if sb == "" {
+		sb = "Unavailable"
+	}
+	fwKV := fw + " · Secure Boot " + sb
+
+	bcdKV := rep.Control.BCDLaunchType
+	if bcdKV == "" {
+		if !rep.Host.IsElevated {
+			bcdKV = "Admin Required"
+		} else {
+			bcdKV = "Unknown"
+		}
+	}
+
+	return panel(gtx, layout.UniformInset(unit.Dp(18)), func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return iconBox(gtx, assets.IconHyperV, unit.Dp(48))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body2(a.theme, "WINDOWS VIRTUALIZATION & DMA PROTECTION")
+										l.TextSize = unit.Sp(10.5)
+										l.Font.Weight = font.Bold
+										l.Color = Palette.TextMuted
+										return l.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return statusLabel(gtx, a.theme, badgeText, badgeCol)
+									}),
+								)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								l := material.H5(a.theme, title)
+								l.TextSize = unit.Sp(18)
+								l.Font.Weight = font.Bold
+								l.Color = Palette.TextPrimary
+								return l.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								l := material.Body2(a.theme, summary)
+								l.TextSize = unit.Sp(11.5)
+								l.Color = Palette.TextBody
+								return l.Layout(gtx)
+							}),
+						)
+					}),
+				)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+			layout.Rigid(divider),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+					layout.Flexed(1.0, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "Kernel DMA / IOMMU", dmaKV, Palette.TextPrimary)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(1.0, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "VBS / Core Isolation", vbsKV, Palette.TextPrimary)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(1.15, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "Firmware & Secure Boot", fwKV, Palette.TextPrimary)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+					layout.Flexed(0.95, func(gtx layout.Context) layout.Dimensions {
+						return kvBlock(gtx, a.theme, "Hypervisor Boot (BCD)", bcdKV, Palette.TextPrimary)
+					}),
+				)
+			}),
+		)
+	})
+}
+
+func (a *App) layoutWindowsVirtCheckRow(gtx layout.Context, row windowsVirtRow) layout.Dimensions {
+	return layout.Inset{Top: unit.Dp(11), Bottom: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return iconBox(gtx, row.icon, unit.Dp(34))
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						l := material.Body1(a.theme, row.title)
+						l.TextSize = unit.Sp(13)
+						l.Font.Weight = font.SemiBold
+						l.Color = Palette.TextPrimary
+						return l.Layout(gtx)
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						l := material.Body2(a.theme, row.subtitle)
+						l.TextSize = unit.Sp(11)
+						l.Color = Palette.TextMuted
+						return l.Layout(gtx)
+					}),
+				)
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return statusLabel(gtx, a.theme, row.status, row.color)
 			}),
 		)
 	})
